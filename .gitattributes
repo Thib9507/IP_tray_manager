@@ -1,0 +1,6 @@
+# Fins de ligne Windows pour les scripts (un .bat en fins de ligne Unix peut mal s'exécuter)
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.md  text eol=crlf
+*.txt text eol=crlf
+*.png binary

@@ -1,0 +1,6 @@
+# Fichiers temporaires (ex. mise à jour de fabricants.txt interrompue)
+*.tmp
+
+# Environnement Python de l'ancienne version
+.venv/
+__pycache__/
