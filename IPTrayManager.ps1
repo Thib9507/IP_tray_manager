@@ -1,7 +1,7 @@
 ﻿# IP Tray Manager - version PowerShell (aucune installation requise)
-# Icône dans la zone de notification pour appliquer rapidement des profils IP.
+# Application Windows : profils IP de la carte réseau, IP rapide et découverte réseau.
 
-param([switch]$Elevated)
+param([switch]$Elevated, [switch]$Minimized)
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -34,10 +34,6 @@ function Show-Message([string]$Text, [string]$Icon = 'Information') {
     [void][Windows.Forms.MessageBox]::Show($Text, $AppName, 'OK', $Icon)
 }
 
-function Show-Balloon([string]$Text, [string]$Icon = 'Info') {
-    if ($script:Tray) { $script:Tray.ShowBalloonTip(3000, $AppName, $Text, $Icon) }
-}
-
 # ================================================================ droits admin
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -48,8 +44,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
         exit 1
     }
     try {
+        $more = if ($Minimized) { ' -Minimized' } else { '' }
         Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList `
-            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Elevated"
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Elevated$more"
     } catch {
         Write-Log "Relance admin refusée : $_"
         Show-Message "Impossible d'obtenir les droits administrateur (UAC refusé ?).`n`n$_" 'Error'
@@ -60,7 +57,17 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 # Une seule instance à la fois
 $script:Mutex = New-Object Threading.Mutex($false, 'Local\IPTrayManager_PS')
 if (-not $script:Mutex.WaitOne(0)) {
-    Show-Message "$AppName est déjà lancé (icône près de l'horloge)."
+    # Déjà lancée : on ramène sa fenêtre au premier plan
+    try {
+        Add-Type -Namespace IPTM -Name Win -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+'@
+        $hw = [IPTM.Win]::FindWindow($null, $AppName)
+        if ($hw -ne [IntPtr]::Zero) { [void][IPTM.Win]::ShowWindow($hw, 9); [void][IPTM.Win]::SetForegroundWindow($hw); exit }
+    } catch {}
+    Show-Message "$AppName est déjà lancé."
     exit
 }
 
@@ -158,19 +165,18 @@ function Set-TargetAdapter([string]$Name) {
     $script:Target = $Name
     [IO.File]::WriteAllText($TargetFile, $Name, $Utf8NoBom)
     # Synchronise les listes déroulantes des fenêtres ouvertes
-    $q = $script:QuickUi
-    if ($q -and -not $q.Form.IsDisposed -and $q.Adapter.SelectedItem -ne $Name) { $q.Adapter.SelectedItem = $Name }
-    # Fenêtre de scan : carte, rappel de la config et plage proposée
+    $h = $script:Hdr
+    if ($h -and $h.Adapter.SelectedItem -ne $Name) {
+        if (-not $h.Adapter.Items.Contains($Name)) { [void]$h.Adapter.Items.Add($Name) }
+        $h.Adapter.SelectedItem = $Name
+    }
+    Update-Header -Profiles
+    # Découverte réseau : plage proposée ; l'infrastructure est réanalysée si l'onglet est affiché
     $s = $script:Scan
-    if ($s -and -not $s.Form.IsDisposed) {
-        if ($s.Adapter.SelectedItem -ne $Name) {
-            if (-not $s.Adapter.Items.Contains($Name)) { [void]$s.Adapter.Items.Add($Name) }
-            $s.Adapter.SelectedItem = $Name
-        }
-        Update-ScanInfo
+    if ($s) {
         $r = Get-AdapterRange $Name
         $s.From.Text = $r[0]; $s.To.Text = $r[1]
-        Start-Infra
+        if ($script:Tabs.SelectedTab -eq $script:Pages.Disco) { Start-Infra }
     }
 }
 
@@ -593,18 +599,20 @@ function Invoke-ConfigChange($Config, [string]$Label, [string]$PingTarget, [hash
     # (affectations séparées : "$x = if ..." aplatirait une liste d'une seule commande)
     if ($Config.Cmds) { $cmds = $Config.Cmds } else { $cmds = Get-ConfigCommands $Config }
 
-    Set-TrayBusy $true "$AppName - en cours..."
+    Set-Busy $true
+    Show-Balloon "$Label..."
     Write-Log "--- $Label"
     Start-Background $NetshWork @{ Cmds = $cmds } {
         param($res, $ctx, $err)
-        Set-TrayBusy $false
+        Set-Busy $false
         foreach ($r in $res) { Write-Log $r.Cmd; if ($r.Out) { Write-Log $r.Out } }
         $failed = @($res | Where-Object { -not $_.Ok })
 
         if ($err -or $failed.Count -or -not $res.Count) {
             $detail = if ($failed.Count) { $failed[0].Out } elseif ($err) { "$err" } else { 'aucune réponse de netsh' }
             Write-Log "ÉCHEC : $($ctx.Label) : $detail"
-            Update-OpenMenu
+            Update-Header -Profiles
+            Show-Balloon "Échec : $($ctx.Label)" 'Error'
             Show-Message "Échec : $($ctx.Label)`n`n$detail" 'Error'
             if ($ctx.Extra.OnFail) { & $ctx.Extra.OnFail $ctx.Extra }
             return
@@ -617,9 +625,8 @@ function Invoke-ConfigChange($Config, [string]$Label, [string]$PingTarget, [hash
         if ($ctx.Ping) { $msg += "`nTest de $($ctx.Ping)..." }
         Show-Balloon $msg
         if ($ctx.Extra.OnOk) { & $ctx.Extra.OnOk $ctx.Extra }
-        if ($script:Cfg -and -not $script:Cfg.Form.IsDisposed) { Update-ProfileList $script:Cfg.List.SelectedIndex }
-        Update-ScanInfo
-        Update-OpenMenu
+        if ($script:Cfg) { Update-ProfileList $script:Cfg.List.SelectedIndex }
+        Update-Header -Profiles
         if ($ctx.Ping) { Start-PingCheck $ctx.Ping }
     } @{ Label = $Label; Ping = $PingTarget; Extra = $Extra }
 }
@@ -663,7 +670,7 @@ function Set-Autostart([bool]$On) {
     if ($On) {
         $user = "$env:USERDOMAIN\$env:USERNAME"
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument `
-            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Elevated"
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Elevated -Minimized"
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
         $principal = New-ScheduledTaskPrincipal -UserId $user -RunLevel Highest -LogonType Interactive
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -741,194 +748,6 @@ function Get-SelectedProfile {
     return $script:Profiles[$i]
 }
 
-# Fenêtre réservée à la gestion des profils : on les applique depuis le menu de l'icône.
-function Build-ConfigWindow {
-    $f = New-Object Windows.Forms.Form
-    $f.Text = "$AppName - Profils"; $f.Font = $UiFont
-    $f.ClientSize = New-Object Drawing.Size(640, 380)
-    $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false
-    $f.StartPosition = 'CenterScreen'; $f.Icon = $script:WinIcon
-
-    $c = @{ Form = $f }
-    $script:Cfg = $c
-
-    $c.List = New-Object Windows.Forms.ListBox
-    $c.List.Location = New-Object Drawing.Point(12, 12); $c.List.Size = New-Object Drawing.Size(240, 284)
-    $c.List.IntegralHeight = $false
-    $f.Controls.Add($c.List)
-
-    [void](Add-Button $f 'Supprimer' 12 306 240 {
-        $p = Get-SelectedProfile
-        if (-not $p) { Show-Message 'Sélectionne un profil.' 'Warning'; return }
-        $ans = [Windows.Forms.MessageBox]::Show("Supprimer le profil « $($p.name) » ?", $AppName, 'YesNo', 'Question')
-        if ($ans -ne 'Yes') { return }
-        $i = $script:Cfg.List.SelectedIndex
-        $rest = @(for ($k = 0; $k -lt $script:Profiles.Count; $k++) { if ($k -ne $i) { $script:Profiles[$k] } })
-        Save-Profiles $rest
-        Update-ProfileList; Clear-ProfileForm
-        $script:Cfg.Status.Text = "Profil supprimé : $($p.name)"
-    })
-
-    $x0 = 270; $x1 = 390; $y = 12; $dy = 32
-    [void](Add-Label $f 'Nom du profil' $x0 $y);  $c.Name = Add-TextBox $f $x1 $y; $y += $dy
-    [void](Add-Label $f 'Mode' $x0 $y)
-    $c.Static = New-Object Windows.Forms.RadioButton
-    $c.Static.Text = 'IP fixe'; $c.Static.Location = New-Object Drawing.Point($x1, ($y + 1)); $c.Static.AutoSize = $true
-    $c.Dhcp = New-Object Windows.Forms.RadioButton
-    $c.Dhcp.Text = 'DHCP (auto)'; $c.Dhcp.Location = New-Object Drawing.Point(($x1 + 90), ($y + 1)); $c.Dhcp.AutoSize = $true
-    $f.Controls.AddRange(@($c.Static, $c.Dhcp)); $y += $dy
-    [void](Add-Label $f 'Adresse IP' $x0 $y);       $c.Ip = Add-TextBox $f $x1 $y 225 'ex : 192.168.1.50'; $y += $dy
-    [void](Add-Label $f 'Masque' $x0 $y);           $c.Mask = Add-TextBox $f $x1 $y 225 '255.255.255.0 ou 24'; $y += $dy
-    [void](Add-Label $f 'Passerelle' $x0 $y);       $c.Gw = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
-    [void](Add-Label $f 'DNS primaire' $x0 $y);     $c.Dns1 = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
-    [void](Add-Label $f 'DNS secondaire' $x0 $y);   $c.Dns2 = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
-    [void](Add-Label $f 'IP supplémentaires' $x0 $y 118); $c.Extra = Add-TextBox $f $x1 $y 225 'ex : 192.168.0.50/24; 10.0.0.5/8'; $y += $dy
-    [void](Add-Label $f 'Tester (ping)' $x0 $y);    $c.Ping = Add-TextBox $f $x1 $y 225 'IP de l''équipement, optionnel'; $y += $dy
-
-    $c.Static.add_CheckedChanged({ Set-FormMode })
-
-    # Enregistrer : met à jour le profil portant ce nom, sinon en crée un nouveau ; puis vide le formulaire
-    [void](Add-Button $f 'Enregistrer' $x1 306 225 {
-        $c = $script:Cfg
-        $p = New-IPProfile @{
-            name = $c.Name.Text; mode = $(if ($c.Dhcp.Checked) { 'dhcp' } else { 'static' })
-            ip = $c.Ip.Text; mask = (ConvertTo-Mask $c.Mask.Text); gateway = $c.Gw.Text
-            dns1 = $c.Dns1.Text; dns2 = $c.Dns2.Text; extra_ips = $c.Extra.Text; ping_target = $c.Ping.Text
-        }
-        if (-not $p.name) { Show-Message 'Donne un nom au profil.' 'Warning'; return }
-        $e = Test-Profile $p
-        if ($e) { Show-Message $e 'Warning'; return }
-        if ($p.mode -eq 'dhcp') { $p.ip = ''; $p.mask = ''; $p.gateway = ''; $p.dns1 = ''; $p.dns2 = ''; $p.extra_ips = '' }
-
-        $list = [Collections.ArrayList]@($script:Profiles)
-        $i = -1
-        for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $p.name) { $i = $k } }
-        $isNew = $i -lt 0
-        if ($isNew) { [void]$list.Add($p) } else { $list[$i] = $p }
-        Save-Profiles $list
-        Update-ProfileList
-        Clear-ProfileForm
-        $c.Status.Text = $(if ($isNew) { "Profil créé : $($p.name)" } else { "Profil modifié : $($p.name)" })
-    })
-
-    $c.Status = Add-Label $f "Profils : $ProfilesFile" 12 350 616
-    $c.Status.ForeColor = [Drawing.Color]::DimGray
-
-    $c.List.add_SelectedIndexChanged({
-        $p = Get-SelectedProfile
-        if (-not $p) { return }
-        $c = $script:Cfg
-        $c.Name.Text = $p.name
-        if ($p.mode -eq 'dhcp') { $c.Dhcp.Checked = $true } else { $c.Static.Checked = $true }
-        $c.Ip.Text = $p.ip; $c.Mask.Text = $p.mask; $c.Gw.Text = $p.gateway
-        $c.Dns1.Text = $p.dns1; $c.Dns2.Text = $p.dns2; $c.Extra.Text = $p.extra_ips; $c.Ping.Text = $p.ping_target
-    })
-
-    # La croix masque la fenêtre au lieu de quitter l'application
-    $f.add_FormClosing({
-        if ($_.CloseReason -eq 'UserClosing') { $_.Cancel = $true; $script:Cfg.Form.Hide() }
-    })
-
-    Clear-ProfileForm
-    Update-ProfileList
-}
-
-function Show-ConfigWindow {
-    if (-not $script:Cfg) { Build-ConfigWindow }
-    Update-ProfileList
-    $script:Cfg.Form.Show()
-    $script:Cfg.Form.WindowState = 'Normal'
-    $script:Cfg.Form.Activate()
-}
-
-# ================================================================ IP rapide
-
-function Show-QuickIp {
-    if ($script:QuickUi -and -not $script:QuickUi.Form.IsDisposed) { $script:QuickUi.Form.Activate(); return }
-
-    $f = New-Object Windows.Forms.Form
-    $f.Text = 'IP rapide'; $f.Font = $UiFont; $f.Icon = $script:WinIcon
-    $f.ClientSize = New-Object Drawing.Size(330, 268)
-    $f.FormBorderStyle = 'FixedToolWindow'; $f.TopMost = $true; $f.StartPosition = 'Manual'
-    $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $f.Location = New-Object Drawing.Point(($wa.Right - 350), ($wa.Bottom - 320))
-
-    $q = @{ Form = $f }
-    $script:QuickUi = $q
-    $x0 = 12; $x1 = 125; $w = 190; $y = 12; $dy = 30
-    [void](Add-Label $f 'Carte' $x0 $y 105);        $q.Adapter = New-AdapterCombo $f $x1 $y $w; $y += $dy
-    [void](Add-Label $f 'Adresse IP' $x0 $y 105);   $q.Ip = Add-TextBox $f $x1 $y $w 'ex : 192.168.1.50'; $y += $dy
-    [void](Add-Label $f 'Masque' $x0 $y 105);       $q.Mask = Add-TextBox $f $x1 $y $w '255.255.255.0 ou 24'; $y += $dy
-    [void](Add-Label $f 'Passerelle' $x0 $y 105);   $q.Gw = Add-TextBox $f $x1 $y $w 'optionnel'; $y += $dy
-    [void](Add-Label $f 'Tester (ping)' $x0 $y 105); $q.Ping = Add-TextBox $f $x1 $y $w 'optionnel'; $y += $dy
-    $q.Add = New-Object Windows.Forms.CheckBox
-    $q.Add.Text = "Ajouter à l'IP actuelle (garder l'existante)"
-    $q.Add.Location = New-Object Drawing.Point($x0, $y); $q.Add.AutoSize = $true
-    $f.Controls.Add($q.Add); $y += $dy
-    [void](Add-Label $f 'Enregistrer sous' $x0 $y 110); $q.Save = Add-TextBox $f $x1 $y $w 'nom de profil, optionnel'; $y += $dy + 6
-    $q.Mask.Text = '255.255.255.0'
-
-    $q.Adapter.add_SelectedIndexChanged({ Set-TargetAdapter $script:QuickUi.Adapter.SelectedItem })
-    $q.Add.add_CheckedChanged({
-        $q = $script:QuickUi
-        $q.Gw.Enabled = -not $q.Add.Checked
-        $q.Save.Enabled = -not $q.Add.Checked
-    })
-
-    $q.Btn = Add-Button $f 'Appliquer' $x1 $y $w {
-        $q = $script:QuickUi
-        $adapter = "$($q.Adapter.SelectedItem)"; $ip = $q.Ip.Text.Trim(); $mask = ConvertTo-Mask $q.Mask.Text
-        $ping = $q.Ping.Text.Trim()
-        if (-not $adapter)          { Show-Message 'Choisis une carte réseau.' 'Warning'; return }
-        if (-not (Test-IPv4 $ip))   { Show-Message 'Adresse IP invalide.' 'Warning'; return }
-        if (-not (Test-IPv4 $mask)) { Show-Message 'Masque invalide (ex : 255.255.255.0 ou 24).' 'Warning'; return }
-        if ($ping -and $ping -notmatch '^[A-Za-z0-9.\-]+$') { Show-Message 'Cible ping invalide.' 'Warning'; return }
-
-        $extra = @{
-            Form   = $q.Form; SaveAs = ''
-            OnOk   = {
-                param($x)
-                if ($x.SaveAs) {
-                    $list = [Collections.ArrayList]@(Get-Profiles)
-                    $idx = -1
-                    for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $x.SaveAs) { $idx = $k } }
-                    if ($idx -ge 0) { $list[$idx] = $x.Profile } else { [void]$list.Add($x.Profile) }
-                    Save-Profiles $list
-                    if ($script:Cfg) { Update-ProfileList }
-                }
-                $x.Form.Close()
-            }
-            OnFail = { param($x) if (-not $x.Form.IsDisposed) { $script:QuickUi.Btn.Enabled = $true; $script:QuickUi.Btn.Text = 'Appliquer' } }
-        }
-
-        if ($q.Add.Checked) {
-            $nic = Get-NicByName $adapter
-            if (-not $nic) { Show-Message "La carte « $adapter » n'existe pas." 'Warning'; return }
-            if ((Get-AdapterRegConfig $nic).Dhcp) {
-                Show-Message ("La carte « $adapter » est en DHCP : on ne peut pas lui ajouter une IP fixe.`n`n" +
-                    "Décoche « Ajouter » pour remplacer sa configuration, ou applique d'abord un profil en IP fixe.") 'Warning'
-                return
-            }
-            $cfg = @{ Adapter = $adapter; Cmds = @(, @('interface', 'ipv4', 'add', 'address', "name=$adapter", "addr=$ip", "mask=$mask")) }
-            $label = "IP ajoutée : $ip sur $adapter"
-        } else {
-            $name = $q.Save.Text.Trim()
-            $p = New-IPProfile @{ name = $(if ($name) { $name } else { 'IP rapide' }); mode = 'static'
-                                  ip = $ip; mask = $mask; gateway = $q.Gw.Text; ping_target = $ping }
-            $e = Test-Profile $p
-            if ($e) { Show-Message $e 'Warning'; return }
-            $extra.SaveAs = $name; $extra.Profile = $p
-            if ($name) { $extra.ProfileName = $name } else { $extra.ClearLastOk = $true }
-            $cfg = ConvertTo-Config $p $adapter
-            $label = "IP appliquée : $ip sur $adapter"
-        }
-        $q.Btn.Enabled = $false; $q.Btn.Text = 'Application...'
-        Invoke-ConfigChange $cfg $label $ping $extra
-    }
-    $f.AcceptButton = $q.Btn
-    $f.Show(); $f.Activate(); $q.Ip.Focus() | Out-Null
-}
-
 # ================================================================ recherche d'équipements
 
 # Plage proposée par défaut : le sous-réseau de la carte (ex. 192.168.1.1 -> 192.168.1.254)
@@ -966,8 +785,9 @@ function Start-Scan {
     $s = $script:Scan
     $r = Get-HostsFromRange $s.From.Text $s.To.Text
     if ($r.Error) { $s.Status.ForeColor = [Drawing.Color]::Firebrick; $s.Status.Text = $r.Error; return }
-    Update-ScanInfo
-    Start-Infra
+    # Infrastructure : réanalysée seulement si l'analyse est ancienne ou porte sur une autre carte
+    # (certains serveurs DHCP ignorent une seconde demande envoyée quelques secondes après la première)
+    if ($s.InfraFor -ne $script:Target -or -not $s.InfraAt -or ((Get-Date) - $s.InfraAt).TotalSeconds -gt 60) { Start-Infra }
     $nic = Get-NicByName $script:Target
     $idx = 0; $own = @(); $ownMac = ''
     if ($nic) {
@@ -1062,18 +882,8 @@ function Update-VendorList {
         $script:VendorCache.Clear()   # rechargée au prochain scan
         Write-Log "Liste des fabricants à jour : $(@($res)[-1]) entrées"
         Show-Balloon "Liste des fabricants à jour ($(@($res)[-1]) entrées)."
+        Update-SettingsInfo
     } @{}
-}
-
-# Ex. "192.168.1.50/24  |  profil GTB"
-function Update-ScanInfo {
-    $s = $script:Scan
-    if (-not $s -or $s.Form.IsDisposed) { return }
-    $nic = Get-NicByName $script:Target
-    $prof = Get-ActiveProfile $nic @(Get-Profiles)
-    $txt = Get-AdapterState $nic
-    $txt += if ($prof) { "  |  profil $($prof.name)" } else { '  |  aucun profil' }
-    $s.Info.Text = $txt
 }
 
 function Copy-ScanIp {
@@ -1082,81 +892,6 @@ function Copy-ScanIp {
     $ip = $s.List.SelectedItems[0].Text
     [Windows.Forms.Clipboard]::SetText($ip)
     $s.Status.Text = "IP copiée : $ip"
-}
-
-function Show-ScanWindow {
-    if ($script:Scan -and -not $script:Scan.Form.IsDisposed) { $script:Scan.Form.Activate(); return }
-
-    $f = New-Object Windows.Forms.Form
-    $f.Text = 'Découverte réseau'; $f.Font = $UiFont; $f.Icon = $script:WinIcon
-    $f.ClientSize = New-Object Drawing.Size(720, 592)
-    $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false; $f.StartPosition = 'CenterScreen'
-
-    $s = @{ Form = $f; InfraSeq = 0; Roles = @{} }
-    $script:Scan = $s
-    # Carte utilisée pour la recherche (partagée avec le menu) + rappel de sa config
-    [void](Add-Label $f 'Carte' 12 12 45)
-    $s.Adapter = New-AdapterCombo $f 60 12 180
-    $s.Info = Add-Label $f '' 252 12 456
-    $s.Info.Font = New-Object Drawing.Font($UiFont, [Drawing.FontStyle]::Bold)
-    $s.Adapter.add_SelectedIndexChanged({ Set-TargetAdapter "$($script:Scan.Adapter.SelectedItem)" })
-    [void](Add-Label $f 'De' 12 46 45);  $s.From = Add-TextBox $f 60 46 130 'ex : 192.168.1.1'
-    [void](Add-Label $f 'à' 200 46 15);  $s.To = Add-TextBox $f 220 46 130 'ex : 192.168.1.254'
-    $s.Btn = Add-Button $f 'Scanner' 566 44 142 { Start-Scan }
-
-    # Cadre « Infrastructure réseau » : serveur(s) DHCP, passerelle, DNS, domaine
-    $g = New-Object Windows.Forms.GroupBox
-    $g.Text = 'Infrastructure réseau'; $g.Location = New-Object Drawing.Point(12, 80); $g.Size = New-Object Drawing.Size(696, 124)
-    $f.Controls.Add($g)
-    $s.Infra = @{}; $s.InfraIcon = @{}
-    # Infobulles : explications détaillées au survol de la ligne ou du ⓘ
-    $s.Tip = New-Object Windows.Forms.ToolTip
-    $s.Tip.AutoPopDelay = 30000; $s.Tip.InitialDelay = 200; $s.Tip.ReshowDelay = 100
-    $y = 22
-    foreach ($row in @(@('Dhcp', 'Serveur DHCP'), @('Gw', 'Passerelle'), @('Dns', 'Serveur DNS'), @('Domain', 'Domaine'))) {
-        [void](Add-Label $g $row[1] 12 $y 100)
-        $v = Add-Label $g '' 115 $y 418
-        $v.AutoEllipsis = $true
-        $s.Infra[$row[0]] = $v
-        $i = Add-Label $g 'ⓘ' 536 ($y - 1) 18
-        $i.ForeColor = [Drawing.Color]::SteelBlue; $i.Cursor = [Windows.Forms.Cursors]::Help; $i.Visible = $false
-        $i.Font = New-Object Drawing.Font('Segoe UI', 10)
-        $s.InfraIcon[$row[0]] = $i
-        $y += 24
-    }
-    [void](Add-Button $g 'Actualiser' 566 18 118 { Start-Infra })
-    $s.FwBtn = Add-Button $g "Autoriser la`ndétection DHCP" 566 52 118 { Enable-DhcpFirewall }
-    $s.FwBtn.Height = 44; $s.FwBtn.Visible = $false
-    # Barre animée pendant l'analyse de l'infrastructure
-    $s.InfraBar = New-Object Windows.Forms.ProgressBar
-    $s.InfraBar.Location = New-Object Drawing.Point(566, 104); $s.InfraBar.Size = New-Object Drawing.Size(118, 10)
-    $s.InfraBar.Style = 'Marquee'; $s.InfraBar.MarqueeAnimationSpeed = 30; $s.InfraBar.Visible = $false
-    $g.Controls.Add($s.InfraBar)
-
-    $s.List = New-Object Windows.Forms.ListView
-    $s.List.Location = New-Object Drawing.Point(12, 214); $s.List.Size = New-Object Drawing.Size(696, 326)
-    $s.List.View = 'Details'; $s.List.FullRowSelect = $true; $s.List.GridLines = $true; $s.List.MultiSelect = $false
-    foreach ($col in @(@('Adresse IP', 105), @('Adresse MAC', 125), @('Ping', 70), @('Fabricant', 185), @('Nom', 185))) {
-        [void]$s.List.Columns.Add($col[0], $col[1])
-    }
-    $f.Controls.Add($s.List)
-    $s.List.add_DoubleClick({ Copy-ScanIp })
-
-    # Barre de progression du scan (remplie selon le nombre d'adresses testées)
-    $s.Bar = New-Object Windows.Forms.ProgressBar
-    $s.Bar.Location = New-Object Drawing.Point(12, 548); $s.Bar.Size = New-Object Drawing.Size(545, 12)
-    $s.Bar.Minimum = 0; $s.Bar.Maximum = 100; $s.Bar.Visible = $false
-    $f.Controls.Add($s.Bar)
-    $s.Status = Add-Label $f 'Indique la plage à scanner, puis clique sur Scanner.' 12 562 545
-    $s.Status.ForeColor = [Drawing.Color]::DimGray
-    [void](Add-Button $f "Copier l'IP" 566 550 142 { Copy-ScanIp })
-
-    Update-ScanInfo
-    $r = Get-AdapterRange $script:Target
-    $s.From.Text = $r[0]; $s.To.Text = $r[1]
-    $f.AcceptButton = $s.Btn
-    $f.Show(); $f.Activate()
-    Start-Infra
 }
 
 # ---------------------------------------------------------------- infrastructure réseau
@@ -1191,6 +926,8 @@ function Start-Infra {
     if (-not $s -or $s.Form.IsDisposed) { return }
     $info = Get-AdapterNetInfo (Get-NicByName $script:Target)
     $s.InfraSeq++
+    $s.InfraFor = $script:Target
+    $s.InfraAt = Get-Date
     foreach ($k in 'Dhcp', 'Gw', 'Dns', 'Domain') { Set-InfraRow $k 'analyse en cours...' ([Drawing.Color]::DimGray) }
     $s.FwBtn.Visible = $false
     $s.InfraBar.Visible = $true
@@ -1362,7 +1099,7 @@ function Enable-DhcpFirewall {
     Start-Infra
 }
 
-# ================================================================ icône + menu
+# ================================================================ icônes et profil actif
 
 function New-AppIcon([Drawing.Color]$Color) {
     $bmp = New-Object Drawing.Bitmap(32, 32)
@@ -1383,58 +1120,6 @@ function New-AppIcon([Drawing.Color]$Color) {
     [Drawing.Icon]::FromHandle($bmp.GetHicon())
 }
 
-# Icône à partir de logo.png (dossier du script), recadrée sur le dessin ; $Opacity < 1 = version estompée
-function New-LogoIcon([float]$Opacity = 1.0, [int]$Size = 32) {
-    $file = Join-Path (Split-Path $ScriptPath) 'logo.png'
-    if (-not (Test-Path $file)) { return $null }
-    try {
-        $src = New-Object Drawing.Bitmap($file)
-        # Cadre englobant des pixels visibles (échantillonné tous les 4 px, c'est suffisant)
-        $minX = $src.Width; $minY = $src.Height; $maxX = 0; $maxY = 0
-        for ($y = 0; $y -lt $src.Height; $y += 4) {
-            for ($x = 0; $x -lt $src.Width; $x += 4) {
-                if ($src.GetPixel($x, $y).A -gt 30) {
-                    if ($x -lt $minX) { $minX = $x }; if ($x -gt $maxX) { $maxX = $x }
-                    if ($y -lt $minY) { $minY = $y }; if ($y -gt $maxY) { $maxY = $y }
-                }
-            }
-        }
-        if ($maxX -le $minX) { $minX = 0; $minY = 0; $maxX = $src.Width - 1; $maxY = $src.Height - 1 }
-        $side = [math]::Max($maxX - $minX, $maxY - $minY) + 8
-        $cx = ($minX + $maxX) / 2; $cy = ($minY + $maxY) / 2
-        $srcRect = New-Object Drawing.RectangleF(($cx - $side / 2), ($cy - $side / 2), $side, $side)
-
-        $bmp = New-Object Drawing.Bitmap($Size, $Size)
-        $g = [Drawing.Graphics]::FromImage($bmp)
-        $g.InterpolationMode = 'HighQualityBicubic'; $g.SmoothingMode = 'AntiAlias'; $g.PixelOffsetMode = 'HighQuality'
-        $attr = New-Object Drawing.Imaging.ImageAttributes
-        $cm = New-Object Drawing.Imaging.ColorMatrix
-        $cm.Matrix33 = $Opacity
-        $attr.SetColorMatrix($cm)
-        $g.DrawImage($src, (New-Object Drawing.Rectangle(0, 0, $Size, $Size)), $srcRect.X, $srcRect.Y, $srcRect.Width, $srcRect.Height, [Drawing.GraphicsUnit]::Pixel, $attr)
-        $g.Dispose(); $src.Dispose()
-        return [Drawing.Icon]::FromHandle($bmp.GetHicon())
-    } catch {
-        Write-Log "Logo illisible : $_"
-        return $null
-    }
-}
-
-# Icône estompée pendant qu'un changement est en cours
-function Set-TrayBusy([bool]$Busy, [string]$Text = $AppName) {
-    $script:Busy = $Busy
-    $script:Tray.Icon = if ($Busy) { $script:BusyIcon } else { $script:AppIcon }
-    $tip = if ($Busy) { $Text } else { $AppName }
-    $script:Tray.Text = $tip.Substring(0, [math]::Min(63, $tip.Length))   # limite Windows : 63 caractères
-}
-
-function Add-MenuItem($Menu, $Text, [scriptblock]$OnClick) {
-    $it = New-Object Windows.Forms.ToolStripMenuItem($Text)
-    if ($OnClick) { $it.add_Click($OnClick) }
-    if ($Menu -is [Windows.Forms.ToolStripMenuItem]) { [void]$Menu.DropDownItems.Add($it) } else { [void]$Menu.Items.Add($it) }
-    $it
-}
-
 # Profil qui correspond à la config actuelle de la carte (le dernier appliqué en priorité), ou $null
 function Get-ActiveProfile($Nic, $Profiles) {
     if (-not $Nic) { return $null }
@@ -1453,168 +1138,581 @@ function Format-ProfileChoice($P) {
     if ($P.mode -eq 'dhcp') { "$($P.name)  -  auto" } else { "$($P.name)  -  $($P.ip)" }
 }
 
-# Rafraîchit le menu s'il est ouvert (après un changement d'IP)
-function Update-OpenMenu {
-    if ($script:Menu -and $script:Menu.Visible -and $script:MenuState) { Update-AdapterMenuItems }
-}
+# ================================================================ fenêtre principale
 
-# Éléments du menu qui dépendent de la carte choisie (rafraîchis quand on change de carte)
-function Update-AdapterMenuItems {
+# En-tête (toujours visible) : carte réseau, profil à appliquer, adresse actuelle
+function Update-Header([switch]$Profiles) {
+    $h = $script:Hdr
+    if (-not $h) { return }
     $nic = Get-NicByName $script:Target
-    $script:MenuState.Text = '      ' + $(if ($script:Busy) { '⏳ Application en cours...' } else { Get-AdapterState $nic })
-
-    $c = if ($nic) { Get-AdapterRegConfig $nic } else { $null }
-
-    # Liste des profils : présélectionne celui qui correspond à la config actuelle de la carte
-    $pc = $script:MenuProfiles
-    $list = @($script:MenuProfileList)
-    $active = Get-ActiveProfile $nic $list
-    $script:MenuSync = $true   # évite d'appliquer un profil en remplissant la liste
-    $pc.Items.Clear()
-    $script:MenuProfileOffset = 0
-    if (-not $list.Count) {
-        [void]$pc.Items.Add('Aucun profil : voir Configurer les profils')
-    } elseif (-not $active) {
-        [void]$pc.Items.Add('Choisir un profil...')
-        $script:MenuProfileOffset = 1
+    if ($script:Busy) {
+        $h.State.Text = '⏳ Application en cours...'; $h.State.ForeColor = [Drawing.Color]::DimGray
+    } else {
+        $mode = ''
+        if ($nic) { $mode = if ((Get-AdapterRegConfig $nic).Dhcp) { '   ·   automatique (DHCP)' } else { '   ·   IP fixe' } }
+        $h.State.Text = (Get-AdapterState $nic) + $mode; $h.State.ForeColor = [Drawing.Color]::Black
     }
-    foreach ($p in $list) { [void]$pc.Items.Add((Format-ProfileChoice $p)) }
-    $sel = 0
-    if ($active) { for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $active.name) { $sel = $k } } }
-    $pc.SelectedIndex = $sel
-    $pc.Enabled = [bool]$nic -and $list.Count -gt 0
-    $script:MenuSync = $false
+    $h.Apply.Enabled = -not $script:Busy
 
-    $sub = $script:MenuRemove
-    $sub.DropDownItems.Clear()
-    $addrs = @()
-    if ($c -and -not $c.Dhcp) { $addrs = @($c.Addresses) }
-    foreach ($a in $addrs) {
-        $ri = Add-MenuItem $sub $a.Ip { Remove-ExtraIp $this.Tag.Adapter $this.Tag.Ip }
-        $ri.Tag = [pscustomobject]@{ Adapter = $script:Target; Ip = $a.Ip }
+    if ($Profiles) {
+        # Liste des profils : présélectionne celui qui correspond à la config actuelle de la carte
+        $list = @(Get-Profiles)
+        $script:HdrProfiles = $list
+        $active = Get-ActiveProfile $nic $list
+        $pc = $h.Profile
+        $pc.BeginUpdate(); $pc.Items.Clear()
+        $script:HdrOffset = 0
+        if (-not $list.Count) {
+            [void]$pc.Items.Add('Aucun profil : voir l''onglet Profils')
+        } elseif (-not $active) {
+            [void]$pc.Items.Add('Choisir un profil...')
+            $script:HdrOffset = 1
+        }
+        foreach ($p in $list) { [void]$pc.Items.Add((Format-ProfileChoice $p)) }
+        $sel = 0
+        if ($active) { for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $active.name) { $sel = $k } } }
+        $pc.SelectedIndex = $sel
+        $pc.EndUpdate()
+        $pc.Enabled = $list.Count -gt 0
     }
-    $sub.Visible = $addrs.Count -gt 1
+    Update-QuickAddresses
 }
 
-function Update-TrayMenu {
-    $m = $script:Menu
-    $m.Items.Clear()
-    $script:Target = Get-TargetAdapter
+# Barre d'état en bas de la fenêtre (remplace les notifications de l'ancienne icône)
+function Show-Balloon([string]$Text, [string]$Icon = 'Info') {
+    if (-not $script:StatusLbl) { return }
+    $t = ($Text -replace "`r?`n", '  —  ').Trim()
+    switch ($Icon) {
+        'Warning' { $script:StatusLbl.ForeColor = [Drawing.Color]::Firebrick; if ($t -notmatch '^[✗⚠]') { $t = '⚠ ' + $t } }
+        'Error'   { $script:StatusLbl.ForeColor = [Drawing.Color]::Firebrick }
+        default   { $script:StatusLbl.ForeColor = [Drawing.Color]::ForestGreen }
+    }
+    $script:StatusLbl.Text = "$(Get-Date -Format 'HH:mm')   $t"
+}
 
-    # Liste déroulante : la carte sur laquelle portent toutes les actions
-    $combo = New-Object Windows.Forms.ToolStripComboBox
-    $combo.DropDownStyle = 'DropDownList'
-    $combo.AutoSize = $false; $combo.Width = 210
-    $combo.ToolTipText = 'Carte réseau modifiée par les actions du menu'
-    foreach ($n in Get-AvailableAdapterNames) { [void]$combo.Items.Add($n) }
-    $combo.SelectedItem = $script:Target
-    $combo.add_SelectedIndexChanged({
-        Set-TargetAdapter "$($this.SelectedItem)"
-        Update-AdapterMenuItems
+# Application en cours : logo estompé et en-tête « en cours »
+function Set-Busy([bool]$Busy) {
+    $script:Busy = $Busy
+    if ($script:Main) { $script:Main.Icon = if ($Busy) { $script:BusyWinIcon } else { $script:WinIcon } }
+    Update-Header
+}
+
+function Invoke-HeaderProfile {
+    $i = $script:Hdr.Profile.SelectedIndex - $script:HdrOffset
+    $list = @($script:HdrProfiles)
+    if ($i -lt 0 -or $i -ge $list.Count) { Show-Message 'Choisis un profil dans la liste.' 'Warning'; return }
+    Invoke-Profile $list[$i]
+}
+
+# ---------------------------------------------------------------- onglet Profils
+
+function Build-ProfilesTab($Page) {
+    $f = $Page
+    $c = @{ Form = $script:Main }
+    $script:Cfg = $c
+
+    $c.List = New-Object Windows.Forms.ListBox
+    $c.List.Location = New-Object Drawing.Point(12, 12); $c.List.Size = New-Object Drawing.Size(240, 284)
+    $c.List.IntegralHeight = $false
+    $f.Controls.Add($c.List)
+
+    [void](Add-Button $f 'Supprimer' 12 306 240 {
+        $p = Get-SelectedProfile
+        if (-not $p) { Show-Message 'Sélectionne un profil.' 'Warning'; return }
+        $ans = [Windows.Forms.MessageBox]::Show("Supprimer le profil « $($p.name) » ?", $AppName, 'YesNo', 'Question')
+        if ($ans -ne 'Yes') { return }
+        $i = $script:Cfg.List.SelectedIndex
+        $rest = @(for ($k = 0; $k -lt $script:Profiles.Count; $k++) { if ($k -ne $i) { $script:Profiles[$k] } })
+        Save-Profiles $rest
+        Update-ProfileList; Clear-ProfileForm
+        Update-Header -Profiles
+        $script:Cfg.Status.Text = "Profil supprimé : $($p.name)"
     })
-    [void]$m.Items.Add($combo)
 
-    # Liste déroulante des profils : choisir un profil l'applique tout de suite à la carte choisie
-    $script:MenuProfileList = @(Get-Profiles)
-    $pc = New-Object Windows.Forms.ToolStripComboBox
-    $pc.DropDownStyle = 'DropDownList'
-    $pc.AutoSize = $false; $pc.Width = 210
-    $pc.ToolTipText = 'Profil à appliquer sur la carte choisie'
-    $pc.add_SelectedIndexChanged({
-        if ($script:MenuSync) { return }
-        $i = $this.SelectedIndex - $script:MenuProfileOffset
-        if ($i -lt 0 -or $i -ge @($script:MenuProfileList).Count) { return }
-        $p = @($script:MenuProfileList)[$i]
-        # Le menu reste ouvert : la ligne d'état affiche la progression puis la nouvelle IP
-        Invoke-Profile $p
-        if ($script:Busy) { $script:MenuState.Text = '      ⏳ Application en cours...' }
+    $x0 = 270; $x1 = 390; $y = 12; $dy = 32
+    [void](Add-Label $f 'Nom du profil' $x0 $y);  $c.Name = Add-TextBox $f $x1 $y; $y += $dy
+    [void](Add-Label $f 'Mode' $x0 $y)
+    $c.Static = New-Object Windows.Forms.RadioButton
+    $c.Static.Text = 'IP fixe'; $c.Static.Location = New-Object Drawing.Point($x1, ($y + 1)); $c.Static.AutoSize = $true
+    $c.Dhcp = New-Object Windows.Forms.RadioButton
+    $c.Dhcp.Text = 'DHCP (auto)'; $c.Dhcp.Location = New-Object Drawing.Point(($x1 + 90), ($y + 1)); $c.Dhcp.AutoSize = $true
+    $f.Controls.AddRange(@($c.Static, $c.Dhcp)); $y += $dy
+    [void](Add-Label $f 'Adresse IP' $x0 $y);       $c.Ip = Add-TextBox $f $x1 $y 225 'ex : 192.168.1.50'; $y += $dy
+    [void](Add-Label $f 'Masque' $x0 $y);           $c.Mask = Add-TextBox $f $x1 $y 225 '255.255.255.0 ou 24'; $y += $dy
+    [void](Add-Label $f 'Passerelle' $x0 $y);       $c.Gw = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
+    [void](Add-Label $f 'DNS primaire' $x0 $y);     $c.Dns1 = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
+    [void](Add-Label $f 'DNS secondaire' $x0 $y);   $c.Dns2 = Add-TextBox $f $x1 $y 225 'optionnel'; $y += $dy
+    [void](Add-Label $f 'IP supplémentaires' $x0 $y 118); $c.Extra = Add-TextBox $f $x1 $y 225 'ex : 192.168.0.50/24; 10.0.0.5/8'; $y += $dy
+    [void](Add-Label $f 'Tester (ping)' $x0 $y);    $c.Ping = Add-TextBox $f $x1 $y 225 'IP de l''équipement, optionnel'; $y += $dy
+
+    $c.Static.add_CheckedChanged({ Set-FormMode })
+
+    # Enregistrer : met à jour le profil portant ce nom, sinon en crée un nouveau ; puis vide le formulaire
+    $c.SaveBtn = Add-Button $f 'Enregistrer' $x1 306 225 {
+        $c = $script:Cfg
+        $p = New-IPProfile @{
+            name = $c.Name.Text; mode = $(if ($c.Dhcp.Checked) { 'dhcp' } else { 'static' })
+            ip = $c.Ip.Text; mask = (ConvertTo-Mask $c.Mask.Text); gateway = $c.Gw.Text
+            dns1 = $c.Dns1.Text; dns2 = $c.Dns2.Text; extra_ips = $c.Extra.Text; ping_target = $c.Ping.Text
+        }
+        if (-not $p.name) { Show-Message 'Donne un nom au profil.' 'Warning'; return }
+        $e = Test-Profile $p
+        if ($e) { Show-Message $e 'Warning'; return }
+        if ($p.mode -eq 'dhcp') { $p.ip = ''; $p.mask = ''; $p.gateway = ''; $p.dns1 = ''; $p.dns2 = ''; $p.extra_ips = '' }
+
+        $list = [Collections.ArrayList]@($script:Profiles)
+        $i = -1
+        for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $p.name) { $i = $k } }
+        $isNew = $i -lt 0
+        if ($isNew) { [void]$list.Add($p) } else { $list[$i] = $p }
+        Save-Profiles $list
+        Update-ProfileList
+        Clear-ProfileForm
+        Update-Header -Profiles
+        $c.Status.Text = $(if ($isNew) { "Profil créé : $($p.name)" } else { "Profil modifié : $($p.name)" })
+    }
+
+    $c.Status = Add-Label $f "Les profils s'appliquent depuis le haut de la fenêtre.   Fichier : $ProfilesFile" 12 350 720
+    $c.Status.ForeColor = [Drawing.Color]::DimGray
+
+    $c.List.add_SelectedIndexChanged({
+        $p = Get-SelectedProfile
+        if (-not $p) { return }
+        $c = $script:Cfg
+        $c.Name.Text = $p.name
+        if ($p.mode -eq 'dhcp') { $c.Dhcp.Checked = $true } else { $c.Static.Checked = $true }
+        $c.Ip.Text = $p.ip; $c.Mask.Text = $p.mask; $c.Gw.Text = $p.gateway
+        $c.Dns1.Text = $p.dns1; $c.Dns2.Text = $p.dns2; $c.Extra.Text = $p.extra_ips; $c.Ping.Text = $p.ping_target
     })
-    $script:MenuProfiles = $pc
-    [void]$m.Items.Add($pc)
 
-    $script:MenuState = Add-MenuItem $m '' $null
-    $script:MenuState.Enabled = $false
-    [void]$m.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+    Clear-ProfileForm
+    Update-ProfileList
+}
 
-    $it = Add-MenuItem $m 'IP rapide...' { Show-QuickIp }
-    $it.Font = New-Object Drawing.Font($m.Font, [Drawing.FontStyle]::Bold)
-    $script:MenuRemove = Add-MenuItem $m 'Retirer une IP' $null
-    [void](Add-MenuItem $m 'Découverte réseau...' { Show-ScanWindow })
-    [void](Add-MenuItem $m 'Configurer les profils...' { Show-ConfigWindow })
-    [void]$m.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+# ---------------------------------------------------------------- onglet IP rapide
 
-    $settings = Add-MenuItem $m 'Paramètres' $null
-    $auto = Add-MenuItem $settings 'Démarrer avec Windows' {
+function Build-QuickTab($Page) {
+    $q = @{ Form = $script:Main }
+    $script:QuickUi = $q
+
+    $g = New-Object Windows.Forms.GroupBox
+    $g.Text = 'Appliquer une adresse sur la carte choisie en haut'; $g.Location = New-Object Drawing.Point(12, 12); $g.Size = New-Object Drawing.Size(400, 262)
+    $Page.Controls.Add($g)
+    $x0 = 14; $x1 = 135; $w = 245; $y = 26; $dy = 30
+    [void](Add-Label $g 'Adresse IP' $x0 $y 115);    $q.Ip = Add-TextBox $g $x1 $y $w 'ex : 192.168.1.50'; $y += $dy
+    [void](Add-Label $g 'Masque' $x0 $y 115);        $q.Mask = Add-TextBox $g $x1 $y $w '255.255.255.0 ou 24'; $y += $dy
+    [void](Add-Label $g 'Passerelle' $x0 $y 115);    $q.Gw = Add-TextBox $g $x1 $y $w 'optionnel'; $y += $dy
+    [void](Add-Label $g 'Tester (ping)' $x0 $y 115); $q.Ping = Add-TextBox $g $x1 $y $w 'optionnel'; $y += $dy
+    $q.Add = New-Object Windows.Forms.CheckBox
+    $q.Add.Text = "Ajouter à l'adresse actuelle (garder l'existante)"
+    $q.Add.Location = New-Object Drawing.Point($x0, $y); $q.Add.AutoSize = $true
+    $g.Controls.Add($q.Add); $y += $dy
+    [void](Add-Label $g 'Enregistrer sous' $x0 $y 115); $q.Save = Add-TextBox $g $x1 $y $w 'nom de profil, optionnel'; $y += $dy + 6
+    $q.Mask.Text = '255.255.255.0'
+
+    $q.Add.add_CheckedChanged({
+        $q = $script:QuickUi
+        $q.Gw.Enabled = -not $q.Add.Checked
+        $q.Save.Enabled = -not $q.Add.Checked
+    })
+
+    $q.Btn = Add-Button $g 'Appliquer' $x1 $y $w {
+        $q = $script:QuickUi
+        $adapter = $script:Target; $ip = $q.Ip.Text.Trim(); $mask = ConvertTo-Mask $q.Mask.Text
+        $ping = $q.Ping.Text.Trim()
+        if (-not $adapter)          { Show-Message 'Choisis une carte réseau en haut de la fenêtre.' 'Warning'; return }
+        if (-not (Test-IPv4 $ip))   { Show-Message 'Adresse IP invalide.' 'Warning'; return }
+        if (-not (Test-IPv4 $mask)) { Show-Message 'Masque invalide (ex : 255.255.255.0 ou 24).' 'Warning'; return }
+        if ($ping -and $ping -notmatch '^[A-Za-z0-9.\-]+$') { Show-Message 'Cible ping invalide.' 'Warning'; return }
+
+        $extra = @{
+            SaveAs = ''
+            OnOk   = {
+                param($x)
+                if ($x.SaveAs) {
+                    $list = [Collections.ArrayList]@(Get-Profiles)
+                    $idx = -1
+                    for ($k = 0; $k -lt $list.Count; $k++) { if ($list[$k].name -eq $x.SaveAs) { $idx = $k } }
+                    if ($idx -ge 0) { $list[$idx] = $x.Profile } else { [void]$list.Add($x.Profile) }
+                    Save-Profiles $list
+                    Update-ProfileList
+                }
+                $q = $script:QuickUi
+                foreach ($t in $q.Ip, $q.Gw, $q.Ping, $q.Save) { $t.Text = '' }
+                $q.Add.Checked = $false
+                $q.Btn.Enabled = $true; $q.Btn.Text = 'Appliquer'
+            }
+            OnFail = { param($x) $script:QuickUi.Btn.Enabled = $true; $script:QuickUi.Btn.Text = 'Appliquer' }
+        }
+
+        if ($q.Add.Checked) {
+            $nic = Get-NicByName $adapter
+            if (-not $nic) { Show-Message "La carte « $adapter » n'existe pas." 'Warning'; return }
+            if ((Get-AdapterRegConfig $nic).Dhcp) {
+                Show-Message ("La carte « $adapter » est en DHCP : on ne peut pas lui ajouter une IP fixe.`n`n" +
+                    "Décoche « Ajouter » pour remplacer sa configuration, ou applique d'abord un profil en IP fixe.") 'Warning'
+                return
+            }
+            $cfg = @{ Adapter = $adapter; Cmds = @(, @('interface', 'ipv4', 'add', 'address', "name=$adapter", "addr=$ip", "mask=$mask")) }
+            $label = "IP ajoutée : $ip sur $adapter"
+        } else {
+            $name = $q.Save.Text.Trim()
+            $p = New-IPProfile @{ name = $(if ($name) { $name } else { 'IP rapide' }); mode = 'static'
+                                  ip = $ip; mask = $mask; gateway = $q.Gw.Text; ping_target = $ping }
+            $e = Test-Profile $p
+            if ($e) { Show-Message $e 'Warning'; return }
+            $extra.SaveAs = $name; $extra.Profile = $p
+            if ($name) { $extra.ProfileName = $name } else { $extra.ClearLastOk = $true }
+            $cfg = ConvertTo-Config $p $adapter
+            $label = "IP appliquée : $ip sur $adapter"
+        }
+        $q.Btn.Enabled = $false; $q.Btn.Text = 'Application...'
+        Invoke-ConfigChange $cfg $label $ping $extra
+    }
+
+    # Adresses actuelles de la carte, avec retrait d'une adresse quand il y en a plusieurs
+    $g2 = New-Object Windows.Forms.GroupBox
+    $g2.Text = 'Adresses de la carte'; $g2.Location = New-Object Drawing.Point(426, 12); $g2.Size = New-Object Drawing.Size(306, 262)
+    $Page.Controls.Add($g2)
+    $q.Addr = New-Object Windows.Forms.ListBox
+    $q.Addr.Location = New-Object Drawing.Point(14, 26); $q.Addr.Size = New-Object Drawing.Size(278, 150); $q.Addr.IntegralHeight = $false
+    $g2.Controls.Add($q.Addr)
+    $q.RemoveBtn = Add-Button $g2 "Retirer l'adresse sélectionnée" 14 184 278 {
+        $q = $script:QuickUi
+        $ip = "$($q.Addr.SelectedItem)" -replace '/.*$', ''
+        if (-not $ip) { Show-Message 'Sélectionne une adresse dans la liste.' 'Warning'; return }
+        $ans = [Windows.Forms.MessageBox]::Show("Retirer l'adresse $ip de la carte « $($script:Target) » ?", $AppName, 'YesNo', 'Question')
+        if ($ans -eq 'Yes') { Remove-ExtraIp $script:Target $ip }
+    }
+    $q.AddrNote = Add-Label $g2 '' 14 216 278
+    $q.AddrNote.Height = 40; $q.AddrNote.ForeColor = [Drawing.Color]::DimGray
+}
+
+function Update-QuickAddresses {
+    $q = $script:QuickUi
+    if (-not $q -or -not $q.Addr) { return }
+    $nic = Get-NicByName $script:Target
+    $q.Addr.BeginUpdate(); $q.Addr.Items.Clear()
+    $static = $false
+    if ($nic) {
+        $c = Get-AdapterRegConfig $nic
+        $static = -not $c.Dhcp
+        if ($static) { foreach ($a in $c.Addresses) { [void]$q.Addr.Items.Add("$($a.Ip)/$(ConvertTo-Prefix $a.Mask)") } }
+        else { foreach ($a in Get-LiveIPv4 $nic) { [void]$q.Addr.Items.Add("$($a.Ip)/$($a.Prefix)") } }
+    }
+    $q.Addr.EndUpdate()
+    $q.RemoveBtn.Enabled = $static -and $q.Addr.Items.Count -gt 1 -and -not $script:Busy
+    $q.AddrNote.Text = if (-not $nic) { 'Carte introuvable.' }
+                       elseif (-not $static) { 'Carte en DHCP : adresse donnée automatiquement, rien à retirer.' }
+                       elseif ($q.Addr.Items.Count -le 1) { 'Une seule adresse : on ne peut retirer que les adresses en plus.' }
+                       else { 'Sélectionne une adresse en plus puis « Retirer ».' }
+}
+
+# ---------------------------------------------------------------- onglet Découverte réseau
+
+function Build-DiscoveryTab($Page) {
+    $f = $Page
+    $s = @{ Form = $script:Main; InfraSeq = 0; Roles = @{}; InfraFor = '' }
+    $script:Scan = $s
+    [void](Add-Label $f 'Scanner de' 12 12 75);  $s.From = Add-TextBox $f 90 12 130 'ex : 192.168.1.1'
+    [void](Add-Label $f 'à' 228 12 15);  $s.To = Add-TextBox $f 246 12 130 'ex : 192.168.1.254'
+    $s.Btn = Add-Button $f 'Scanner' 590 10 142 { Start-Scan }
+
+    # Cadre « Infrastructure réseau » : serveur(s) DHCP, passerelle, DNS, domaine
+    $g = New-Object Windows.Forms.GroupBox
+    $g.Text = 'Infrastructure réseau'; $g.Location = New-Object Drawing.Point(12, 46); $g.Size = New-Object Drawing.Size(720, 124)
+    $f.Controls.Add($g)
+    $s.Infra = @{}; $s.InfraIcon = @{}
+    # Infobulles : explications détaillées au survol de la ligne ou du ⓘ
+    $s.Tip = New-Object Windows.Forms.ToolTip
+    $s.Tip.AutoPopDelay = 30000; $s.Tip.InitialDelay = 200; $s.Tip.ReshowDelay = 100
+    $y = 22
+    foreach ($row in @(@('Dhcp', 'Serveur DHCP'), @('Gw', 'Passerelle'), @('Dns', 'Serveur DNS'), @('Domain', 'Domaine'))) {
+        [void](Add-Label $g $row[1] 12 $y 100)
+        $v = Add-Label $g '' 115 $y 442
+        $v.AutoEllipsis = $true
+        $s.Infra[$row[0]] = $v
+        $i = Add-Label $g 'ⓘ' 560 ($y - 1) 18
+        $i.ForeColor = [Drawing.Color]::SteelBlue; $i.Cursor = [Windows.Forms.Cursors]::Help; $i.Visible = $false
+        $i.Font = New-Object Drawing.Font('Segoe UI', 10)
+        $s.InfraIcon[$row[0]] = $i
+        $y += 24
+    }
+    [void](Add-Button $g 'Actualiser' 590 18 118 { Start-Infra })
+    $s.FwBtn = Add-Button $g "Autoriser la`ndétection DHCP" 590 52 118 { Enable-DhcpFirewall }
+    $s.FwBtn.Height = 44; $s.FwBtn.Visible = $false
+    # Barre animée pendant l'analyse de l'infrastructure
+    $s.InfraBar = New-Object Windows.Forms.ProgressBar
+    $s.InfraBar.Location = New-Object Drawing.Point(590, 104); $s.InfraBar.Size = New-Object Drawing.Size(118, 10)
+    $s.InfraBar.Style = 'Marquee'; $s.InfraBar.MarqueeAnimationSpeed = 30; $s.InfraBar.Visible = $false
+    $g.Controls.Add($s.InfraBar)
+    foreach ($k in 'Dhcp', 'Gw', 'Dns', 'Domain') { $s.Infra[$k].Text = '-'; $s.Infra[$k].ForeColor = [Drawing.Color]::DimGray }
+
+    $s.List = New-Object Windows.Forms.ListView
+    $s.List.Location = New-Object Drawing.Point(12, 180); $s.List.Size = New-Object Drawing.Size(720, 316)
+    $s.List.View = 'Details'; $s.List.FullRowSelect = $true; $s.List.GridLines = $true; $s.List.MultiSelect = $false
+    foreach ($col in @(@('Adresse IP', 105), @('Adresse MAC', 125), @('Ping', 70), @('Fabricant', 195), @('Nom', 200))) {
+        [void]$s.List.Columns.Add($col[0], $col[1])
+    }
+    $f.Controls.Add($s.List)
+    $s.List.add_DoubleClick({ Copy-ScanIp })
+
+    # Barre de progression du scan (remplie selon le nombre d'adresses testées)
+    $s.Bar = New-Object Windows.Forms.ProgressBar
+    $s.Bar.Location = New-Object Drawing.Point(12, 504); $s.Bar.Size = New-Object Drawing.Size(569, 12)
+    $s.Bar.Minimum = 0; $s.Bar.Maximum = 100; $s.Bar.Visible = $false
+    $f.Controls.Add($s.Bar)
+    $s.Status = Add-Label $f 'Indique la plage à scanner, puis clique sur Scanner.' 12 518 569
+    $s.Status.ForeColor = [Drawing.Color]::DimGray
+    [void](Add-Button $f "Copier l'IP" 590 506 142 { Copy-ScanIp })
+
+    $r = Get-AdapterRange $script:Target
+    $s.From.Text = $r[0]; $s.To.Text = $r[1]
+}
+
+# ---------------------------------------------------------------- onglet Paramètres
+
+function Build-SettingsTab($Page) {
+    $p = @{}
+    $script:SetUi = $p
+    $g = New-Object Windows.Forms.GroupBox
+    $g.Text = 'Lancement'; $g.Location = New-Object Drawing.Point(12, 12); $g.Size = New-Object Drawing.Size(720, 112)
+    $Page.Controls.Add($g)
+    $p.Auto = New-Object Windows.Forms.CheckBox
+    $p.Auto.Text = "Démarrer avec Windows (la fenêtre s'ouvre réduite dans la barre des tâches)"
+    $p.Auto.Location = New-Object Drawing.Point(14, 26); $p.Auto.AutoSize = $true
+    $p.Auto.Checked = $script:Autostart
+    $g.Controls.Add($p.Auto)
+    $p.Auto.add_CheckedChanged({
+        $p = $script:SetUi
+        if ($p.Auto.Checked -eq $script:Autostart) { return }
         try {
-            Set-Autostart (-not $script:Autostart)
+            Set-Autostart $p.Auto.Checked
             $script:Autostart = Test-Autostart
+            Show-Balloon $(if ($script:Autostart) { 'Démarrage avec Windows activé.' } else { 'Démarrage avec Windows désactivé.' })
         } catch {
             Write-Log "Erreur démarrage auto : $_"
             Show-Message "Impossible de modifier le démarrage automatique :`n$_" 'Error'
+            $p.Auto.Checked = $script:Autostart
         }
-    }
-    $auto.Checked = $script:Autostart
-    [void](Add-MenuItem $settings 'Ouvrir le log' { if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile } })
-    [void](Add-MenuItem $settings 'Ouvrir le dossier des profils' { Start-Process explorer.exe $AppDir })
-    $vf = Get-Item $VendorFile -ErrorAction SilentlyContinue
-    $vendorLabel = if ($vf) { "Mettre à jour la liste des fabricants (du $($vf.LastWriteTime.ToString('dd/MM/yyyy')))" } else { 'Télécharger la liste des fabricants' }
-    [void](Add-MenuItem $settings $vendorLabel { Update-VendorList })
-
-    [void](Add-MenuItem $m 'Quitter' {
-        $script:Tray.Visible = $false
-        $script:Tray.Dispose()
-        $script:Ctx.ExitThread()
     })
+    [void](Add-Button $g 'Créer les raccourcis (Bureau et menu Démarrer)' 14 58 330 {
+        try {
+            $made = New-AppShortcuts
+            Show-Balloon "Raccourcis créés : $($made -join ' et ')."
+        } catch {
+            Write-Log "Raccourcis : échec : $_"
+            Show-Message "Impossible de créer les raccourcis :`n`n$_" 'Error'
+        }
+    })
+    $note = Add-Label $g "Ils lancent l'application avec son logo ; ensuite, clic droit sur l'icône de la barre des tâches > Épingler." 352 62 360
+    $note.Height = 40; $note.ForeColor = [Drawing.Color]::DimGray
 
-    Update-AdapterMenuItems
+    $g2 = New-Object Windows.Forms.GroupBox
+    $g2.Text = 'Fichiers'; $g2.Location = New-Object Drawing.Point(12, 136); $g2.Size = New-Object Drawing.Size(720, 112)
+    $Page.Controls.Add($g2)
+    [void](Add-Button $g2 'Ouvrir le journal' 14 26 200 { if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile } })
+    [void](Add-Button $g2 'Ouvrir le dossier des profils' 224 26 200 { Start-Process explorer.exe $AppDir })
+    [void](Add-Button $g2 'Mettre à jour la liste des fabricants' 14 66 260 { Update-VendorList })
+    $p.Vendor = Add-Label $g2 '' 284 70 420
+    $p.Vendor.ForeColor = [Drawing.Color]::DimGray
+    Update-SettingsInfo
+
+    $info = Add-Label $Page ("Profils : $ProfilesFile`nJournal : $LogFile`nScript : $ScriptPath") 12 262 720
+    $info.Height = 60; $info.ForeColor = [Drawing.Color]::DimGray
 }
 
-# Logo de logo.png (icône dessinée en secours si le fichier manque)
-$script:AppIcon   = New-LogoIcon 1.0
-$script:BusyIcon  = New-LogoIcon 0.4
-if (-not $script:AppIcon)  { $script:AppIcon  = New-AppIcon ([Drawing.Color]::FromArgb(40, 120, 220)) }
-if (-not $script:BusyIcon) { $script:BusyIcon = New-AppIcon ([Drawing.Color]::FromArgb(230, 140, 30)) }
-# Version plus grande pour les fenêtres (barre des tâches, Alt+Tab)
-$script:WinIcon   = New-LogoIcon 1.0 64
-if (-not $script:WinIcon)  { $script:WinIcon  = $script:AppIcon }
-$script:Autostart = Test-Autostart
-$script:Busy      = $false
-$script:Profiles  = @()
-$script:Cfg       = $null
-$script:QuickUi   = $null
-$script:Scan      = $null
-$script:Target    = Get-TargetAdapter
-$script:MenuSync  = $false
+function Update-SettingsInfo {
+    $p = $script:SetUi
+    if (-not $p) { return }
+    $vf = Get-Item $VendorFile -ErrorAction SilentlyContinue
+    $p.Vendor.Text = if ($vf) { "Liste du $($vf.LastWriteTime.ToString('dd/MM/yyyy')) (mise à jour possible une fois par semaine)." }
+                     else { "Liste absente : la colonne Fabricant de la découverte restera vide." }
+}
+
+# ---------------------------------------------------------------- raccourcis et icône .ico
+
+# Logo recadré sur le dessin, à la taille voulue ; $Opacity < 1 = version estompée
+function New-LogoBitmap([int]$Size = 32, [float]$Opacity = 1.0) {
+    $file = Join-Path (Split-Path $ScriptPath) 'logo.png'
+    if (-not (Test-Path $file)) { return $null }
+    $src = New-Object Drawing.Bitmap($file)
+    try {
+        # Cadre englobant des pixels visibles (échantillonné tous les 4 px, c'est suffisant)
+        $minX = $src.Width; $minY = $src.Height; $maxX = 0; $maxY = 0
+        for ($y = 0; $y -lt $src.Height; $y += 4) {
+            for ($x = 0; $x -lt $src.Width; $x += 4) {
+                if ($src.GetPixel($x, $y).A -gt 30) {
+                    if ($x -lt $minX) { $minX = $x }; if ($x -gt $maxX) { $maxX = $x }
+                    if ($y -lt $minY) { $minY = $y }; if ($y -gt $maxY) { $maxY = $y }
+                }
+            }
+        }
+        if ($maxX -le $minX) { $minX = 0; $minY = 0; $maxX = $src.Width - 1; $maxY = $src.Height - 1 }
+        $side = [math]::Max($maxX - $minX, $maxY - $minY) + 8
+        $cx = ($minX + $maxX) / 2; $cy = ($minY + $maxY) / 2
+        $bmp = New-Object Drawing.Bitmap($Size, $Size)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = 'HighQualityBicubic'; $g.SmoothingMode = 'AntiAlias'; $g.PixelOffsetMode = 'HighQuality'
+        $attr = New-Object Drawing.Imaging.ImageAttributes
+        $cm = New-Object Drawing.Imaging.ColorMatrix
+        $cm.Matrix33 = $Opacity
+        $attr.SetColorMatrix($cm)
+        $g.DrawImage($src, (New-Object Drawing.Rectangle(0, 0, $Size, $Size)), [float]($cx - $side / 2), [float]($cy - $side / 2), [float]$side, [float]$side, [Drawing.GraphicsUnit]::Pixel, $attr)
+        $g.Dispose()
+        return $bmp
+    } finally { $src.Dispose() }
+}
+
+function New-LogoIcon([float]$Opacity = 1.0, [int]$Size = 32) {
+    try {
+        $bmp = New-LogoBitmap $Size $Opacity
+        if (-not $bmp) { return $null }
+        return [Drawing.Icon]::FromHandle($bmp.GetHicon())
+    } catch {
+        Write-Log "Logo illisible : $_"
+        return $null
+    }
+}
+
+# Fichier .ico multi-tailles (16 à 256 px, images PNG) pour les raccourcis
+function Save-AppIco([string]$Path) {
+    $sizes = 16, 24, 32, 48, 64, 256
+    $pngs = foreach ($sz in $sizes) {
+        $b = New-LogoBitmap $sz
+        if (-not $b) { throw 'logo.png introuvable' }
+        $ms = New-Object IO.MemoryStream
+        $b.Save($ms, [Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+        , $ms.ToArray()
+    }
+    $fs = [IO.File]::Create($Path)
+    $w = New-Object IO.BinaryWriter($fs)
+    try {
+        $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$sizes.Count)
+        $offset = 6 + 16 * $sizes.Count
+        for ($i = 0; $i -lt $sizes.Count; $i++) {
+            $sz = $sizes[$i]; $len = $pngs[$i].Length
+            $w.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz })); $w.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz }))
+            $w.Write([byte]0); $w.Write([byte]0); $w.Write([uint16]1); $w.Write([uint16]32)
+            $w.Write([uint32]$len); $w.Write([uint32]$offset)
+            $offset += $len
+        }
+        foreach ($png in $pngs) { $w.Write([byte[]]$png) }
+    } finally { $w.Close() }
+}
+
+# Raccourcis Bureau + menu Démarrer : lancent le script sans fenêtre console, avec le logo
+function New-AppShortcuts {
+    $ico = Join-Path $AppDir 'IPTrayManager.ico'
+    Save-AppIco $ico
+    $sh = New-Object -ComObject WScript.Shell
+    $made = @()
+    foreach ($place in @(@('Bureau', [Environment]::GetFolderPath('Desktop')), @('menu Démarrer', [Environment]::GetFolderPath('Programs')))) {
+        $lnk = $sh.CreateShortcut((Join-Path $place[1] "$AppName.lnk"))
+        $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+        $lnk.WorkingDirectory = Split-Path $ScriptPath
+        $lnk.IconLocation = "$ico,0"
+        $lnk.WindowStyle = 7   # réduit : pas de fenêtre console visible au lancement
+        $lnk.Description = 'Profils IP et découverte réseau'
+        $lnk.Save()
+        $made += $place[0]
+        Write-Log "Raccourci créé : $($lnk.FullName)"
+    }
+    $made
+}
+
+# ---------------------------------------------------------------- construction de la fenêtre
+
+function Build-MainWindow {
+    $m = New-Object Windows.Forms.Form
+    $m.Text = $AppName; $m.Font = $UiFont; $m.Icon = $script:WinIcon
+    $m.ClientSize = New-Object Drawing.Size(780, 712)
+    $m.FormBorderStyle = 'FixedSingle'; $m.MaximizeBox = $false; $m.StartPosition = 'CenterScreen'
+    $script:Main = $m
+
+    # --- En-tête
+    $h = @{}
+    $script:Hdr = $h
+    $hg = New-Object Windows.Forms.GroupBox
+    $hg.Text = 'Carte réseau et profil'; $hg.Location = New-Object Drawing.Point(12, 8); $hg.Size = New-Object Drawing.Size(756, 84)
+    $m.Controls.Add($hg)
+    [void](Add-Label $hg 'Carte réseau' 14 22 104)
+    $h.Adapter = New-AdapterCombo $hg 122 22 190
+    $h.Adapter.add_SelectedIndexChanged({ Set-TargetAdapter "$($script:Hdr.Adapter.SelectedItem)" })
+    [void](Add-Label $hg 'Profil' 328 22 45)
+    $h.Profile = New-Object Windows.Forms.ComboBox
+    $h.Profile.Location = New-Object Drawing.Point(376, 22); $h.Profile.Width = 240; $h.Profile.DropDownStyle = 'DropDownList'
+    $hg.Controls.Add($h.Profile)
+    $h.Apply = Add-Button $hg 'Appliquer le profil' 626 20 118 { Invoke-HeaderProfile }
+    [void](Add-Label $hg 'Adresse actuelle' 14 52 104)
+    $h.State = Add-Label $hg '' 122 52 622
+    $h.State.Font = New-Object Drawing.Font($UiFont, [Drawing.FontStyle]::Bold)
+
+    # --- Onglets
+    $tabs = New-Object Windows.Forms.TabControl
+    $tabs.Location = New-Object Drawing.Point(12, 100); $tabs.Size = New-Object Drawing.Size(756, 578)
+    $m.Controls.Add($tabs)
+    $script:Tabs = $tabs
+    $pages = @{}
+    foreach ($t in @(@('Profils', 'Profils'), @('Quick', 'IP rapide'), @('Disco', 'Découverte réseau'), @('Settings', 'Paramètres'))) {
+        $pg = New-Object Windows.Forms.TabPage($t[1])
+        $pg.UseVisualStyleBackColor = $true
+        [void]$tabs.TabPages.Add($pg)
+        $pages[$t[0]] = $pg
+    }
+    $script:Pages = $pages
+    Build-ProfilesTab $pages.Profils
+    Build-QuickTab $pages.Quick
+    Build-DiscoveryTab $pages.Disco
+    Build-SettingsTab $pages.Settings
+
+    # Touche Entrée = bouton principal de l'onglet ; la découverte s'analyse à la première ouverture de l'onglet
+    $tabs.add_SelectedIndexChanged({
+        $pg = $script:Tabs.SelectedTab
+        $script:Main.AcceptButton = if ($pg -eq $script:Pages.Profils) { $script:Cfg.SaveBtn }
+                                    elseif ($pg -eq $script:Pages.Quick) { $script:QuickUi.Btn }
+                                    elseif ($pg -eq $script:Pages.Disco) { $script:Scan.Btn }
+                                    else { $null }
+        if ($pg -eq $script:Pages.Disco -and $script:Scan.InfraFor -ne $script:Target) { Start-Infra }
+    })
+    $m.AcceptButton = $script:Cfg.SaveBtn
+
+    # --- Barre d'état
+    $ss = New-Object Windows.Forms.StatusStrip
+    $script:StatusLbl = New-Object Windows.Forms.ToolStripStatusLabel
+    $script:StatusLbl.Spring = $true; $script:StatusLbl.TextAlign = 'MiddleLeft'
+    $script:StatusLbl.Text = 'Prêt.'
+    [void]$ss.Items.Add($script:StatusLbl)
+    $m.Controls.Add($ss)
+
+    # Rafraîchit l'adresse affichée (câble branché/débranché, changement fait ailleurs)
+    $script:Refresh = New-Object Windows.Forms.Timer
+    $script:Refresh.Interval = 3000
+    $script:Refresh.add_Tick({ if (-not $script:Busy -and $script:Main.WindowState -ne 'Minimized') { Update-Header } })
+    $script:Refresh.Start()
+
+    Update-Header -Profiles
+    $m
+}
+
+# ================================================================ démarrage
+
+$script:WinIcon     = New-LogoIcon 1.0 64
+$script:BusyWinIcon = New-LogoIcon 0.4 64
+if (-not $script:WinIcon)     { $script:WinIcon     = New-AppIcon ([Drawing.Color]::FromArgb(40, 120, 220)) }
+if (-not $script:BusyWinIcon) { $script:BusyWinIcon = New-AppIcon ([Drawing.Color]::FromArgb(230, 140, 30)) }
+$script:Autostart      = Test-Autostart
+$script:Busy           = $false
+$script:Profiles       = @()
+$script:Target         = Get-TargetAdapter
 $script:VendorCache    = @{}      # fabricants.txt en mémoire (chargé au premier scan)
 $script:VendorUpdating = $false
-$script:MenuProfileList   = @()
-$script:MenuProfileOffset = 0
+$script:HdrProfiles    = @()
+$script:HdrOffset      = 0
 
-$script:Menu = New-Object Windows.Forms.ContextMenuStrip
-$script:Menu.ShowItemToolTips = $true
-$script:Menu.add_Opening({
-    param($s, $e)
-    try { Update-TrayMenu } catch { Write-Log "Erreur menu : $_" }
-    $e.Cancel = $false
-})
-[void]$script:Menu.Items.Add('...')   # un élément est requis pour que l'événement Opening se déclenche
-
-$script:Tray = New-Object Windows.Forms.NotifyIcon
-$script:Tray.Icon = $script:AppIcon
-$script:Tray.Text = $AppName
-$script:Tray.ContextMenuStrip = $script:Menu
-$script:Tray.Visible = $true
-
-# Clic gauche = ouvrir le menu aussi
-$script:Tray.add_MouseUp({
-    param($s, $e)
-    if ($e.Button -eq 'Left') {
-        $mi = [Windows.Forms.NotifyIcon].GetMethod('ShowContextMenu', [Reflection.BindingFlags]'Instance,NonPublic')
-        $mi.Invoke($script:Tray, $null)
-    }
-})
-
-Write-Log 'Icône prête'
-$script:Ctx = New-Object Windows.Forms.ApplicationContext
-[Windows.Forms.Application]::Run($script:Ctx)
+$main = Build-MainWindow
+if ($Minimized) { $main.WindowState = 'Minimized' }
+Write-Log 'Fenêtre prête'
+[Windows.Forms.Application]::Run($main)
 Write-Log 'Arrêt'
