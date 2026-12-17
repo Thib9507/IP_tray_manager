@@ -7,11 +7,13 @@ Aucune installation : utilise uniquement PowerShell et .NET, déjà présents da
 
 Double-clic sur `LANCER.bat` puis accepter la demande administrateur (UAC). Changer l'IP nécessite les droits admin.
 
-Pour l'avoir comme une application classique : onglet **Paramètres** > *Créer les raccourcis*. Un raccourci avec le logo est créé sur le Bureau et dans le menu Démarrer. Pour l'épingler, clic droit sur l'icône dans la barre des tâches > *Épingler*.
+Pour l'avoir comme une application classique : page **Paramètres** > *Créer les raccourcis*. Un raccourci avec le logo est créé sur le Bureau et dans le menu Démarrer. Pour l'épingler, clic droit sur l'icône dans la barre des tâches > *Épingler*.
 
 Relancer l'application alors qu'elle est déjà ouverte ramène simplement sa fenêtre au premier plan. Fermer la fenêtre quitte l'application.
 
 ## Fenêtre
+
+Interface moderne (WPF) : barre de navigation à gauche (Profils, IP rapide, Découverte réseau, Paramètres), cartes claires, boutons principaux dans le jaune du logo.
 
 ### En-tête (toujours visible)
 
@@ -21,11 +23,11 @@ Relancer l'application alors qu'elle est déjà ouverte ramène simplement sa fe
 
 La barre d'état en bas affiche le résultat des actions (profil appliqué, résultat du test ping, erreurs).
 
-### Onglet Profils
+### Page Profils
 
 Créer, modifier ou supprimer des profils. *Enregistrer* met à jour le profil qui porte ce nom, sinon en crée un nouveau, puis vide le formulaire pour le suivant. Cliquer sur un profil de la liste charge ses valeurs pour le modifier.
 
-### Onglet IP rapide
+### Page IP rapide
 
 - Appliquer une adresse ponctuelle sur la carte choisie en haut. Options :
   - *Ajouter à l'adresse actuelle* : garde l'adresse existante et en ajoute une (la carte doit être en IP fixe) ;
@@ -33,9 +35,9 @@ Créer, modifier ou supprimer des profils. *Enregistrer* met à jour le profil q
   - *Enregistrer sous* : sauvegarde la saisie comme profil.
 - **Adresses de la carte** : les adresses actuelles, avec *Retirer l'adresse sélectionnée* quand la carte en a plusieurs.
 
-### Onglet Découverte réseau
+### Page Découverte réseau
 
-- Cadre **Infrastructure réseau**, analysé à l'ouverture de l'onglet, au changement de carte et au scan (si la dernière analyse a plus d'une minute), sans modifier la config IP du PC :
+- Cadre **Infrastructure réseau**, analysé à l'ouverture de la page, au changement de carte et au scan (si la dernière analyse a plus d'une minute), sans modifier la config IP du PC :
   - *Serveur DHCP* : l'outil envoie une demande DHCP et écoute les réponses pendant 3 s sans en accepter aucune. Il affiche le serveur et l'adresse qu'il donnerait, et signale en rouge si plusieurs serveurs répondent (conflit probable) ;
   - *Passerelle* et *Serveur DNS* : ceux de la carte et ceux proposés par le DHCP, avec ✓ répond / ✗ ne répond pas ;
   - *Domaine* : suffixe DNS proposé par le DHCP ou configuré sur la carte ;
@@ -43,7 +45,7 @@ Créer, modifier ou supprimer des profils. *Enregistrer* met à jour le profil q
 - Couleurs : vert = trouvé et répond ; rouge = absent ou ne répond pas ; gris = sans objet. Le ⓘ au bout de chaque ligne (ou le survol du texte) explique le résultat en détail : ce qu'est l'élément, d'où vient l'adresse, ce que proposerait le serveur DHCP (IP, masque, passerelle, DNS, durée du bail).
 - Scan des adresses *de ... à ...* (1024 maximum ; le sous-réseau de la carte est proposé par défaut), avec barre de progression et « ✓ Terminé » à la fin. Une ligne par adresse (en gris : pas de réponse) avec MAC, ping, fabricant (déduit du début de la MAC) et nom ; les équipements qui bloquent le ping sont trouvés via la table ARP. La colonne Nom indique aussi les rôles : [DHCP], [Passerelle], [DNS]. Double-clic pour copier l'IP.
 
-### Onglet Paramètres
+### Page Paramètres
 
 Démarrer avec Windows (la fenêtre s'ouvre réduite dans la barre des tâches), créer les raccourcis Bureau et menu Démarrer, ouvrir le journal ou le dossier des profils, mettre à jour la liste des fabricants (au plus une fois par semaine).
 
