@@ -16,6 +16,7 @@ $TargetFile   = Join-Path $AppDir 'carte.txt'
 $TaskName     = 'IPTrayManager'
 $VendorFile   = Join-Path (Split-Path $ScriptPath) 'fabricants.txt'   # liste des fabricants (début de MAC)
 $ManufUrl     = 'https://www.wireshark.org/download/automated/data/manuf'
+$DhcpRuleName = 'IP Tray Manager - réponses DHCP'   # règle de pare-feu créée sur demande (Découverte réseau)
 $Utf8NoBom    = New-Object System.Text.UTF8Encoding($false)
 
 if (-not (Test-Path $AppDir)) { New-Item -ItemType Directory -Path $AppDir | Out-Null }
@@ -169,6 +170,7 @@ function Set-TargetAdapter([string]$Name) {
         Update-ScanInfo
         $r = Get-AdapterRange $Name
         $s.From.Text = $r[0]; $s.To.Text = $r[1]
+        Start-Infra
     }
 }
 
@@ -405,6 +407,104 @@ $VendorUpdateWork = {
     [IO.File]::WriteAllLines($tmp, $out, (New-Object Text.UTF8Encoding($false)))
     Move-Item -Force $tmp $a.Dst
     $out.Count
+}.ToString()
+
+# Infrastructure réseau, sans modifier la config IP du PC :
+# 1. le pare-feu laisse-t-il passer les réponses DHCP vers PowerShell ?
+# 2. DHCPDISCOVER en diffusion, écoute des DHCPOFFER pendant 3 s, sans jamais répondre (aucune adresse acceptée)
+# 3. ping des passerelles et question DNS aux serveurs DNS (config de la carte + propositions DHCP)
+$InfraWork = {
+    param($a)
+    $r = [ordered]@{ Offers = @(); ProbeError = ''; Blocked = $false; Gateways = @(); Dns = @(); Domain = '' }
+
+    try {
+        $blocks = @(Get-NetFirewallApplicationFilter -ErrorAction Stop | Where-Object { $_.Program -like '*\powershell.exe' } |
+            Get-NetFirewallRule | Where-Object { "$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Block' -and "$($_.Enabled)" -eq 'True' })
+        $allow = @(Get-NetFirewallRule -DisplayName $a.RuleName -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'True' })
+        $r.Blocked = ($blocks.Count -gt 0) -or ($allow.Count -eq 0)
+    } catch {}
+
+    $toIps = { param($b) if (-not $b) { @() } else { @(for ($k = 0; $k + 3 -lt $b.Count; $k += 4) { '{0}.{1}.{2}.{3}' -f $b[$k], $b[$k + 1], $b[$k + 2], $b[$k + 3] }) } }
+    if ($a.Ip) {
+        $sock = $null
+        try {
+            $sock = New-Object Net.Sockets.Socket([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
+            $sock.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+            $sock.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::Broadcast, $true)
+            $sock.Bind((New-Object Net.IPEndPoint([Net.IPAddress]::Parse($a.Ip), 68)))
+            $xid = [byte[]](1..4 | ForEach-Object { Get-Random -Maximum 256 })
+            $p = New-Object byte[] 300
+            $p[0] = 1; $p[1] = 1; $p[2] = 6                       # requête, Ethernet, MAC de 6 octets
+            [Array]::Copy($xid, 0, $p, 4, 4)
+            $p[10] = 0x80                                          # réponse en diffusion
+            [Array]::Copy([byte[]]$a.Mac, 0, $p, 28, 6)
+            $opts = [byte[]](99, 130, 83, 99,  53, 1, 1,  55, 6, 1, 3, 6, 15, 51, 54,  255)   # cookie, DISCOVER, options voulues
+            [Array]::Copy($opts, 0, $p, 236, $opts.Length)
+            [void]$sock.SendTo($p, (New-Object Net.IPEndPoint([Net.IPAddress]::Broadcast, 67)))
+            $sock.ReceiveTimeout = 400
+            $buf = New-Object byte[] 1500
+            $deadline = (Get-Date).AddSeconds(3)
+            while ((Get-Date) -lt $deadline) {
+                $from = [Net.EndPoint](New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0))
+                try { $len = $sock.ReceiveFrom($buf, [ref]$from) } catch { continue }
+                if ($len -lt 244 -or $buf[0] -ne 2) { continue }
+                if (@(0..3 | Where-Object { $buf[4 + $_] -ne $xid[$_] }).Count) { continue }   # pas notre demande
+                $o = @{}; $i = 240
+                while ($i + 1 -lt $len -and $buf[$i] -ne 255) {
+                    if ($buf[$i] -eq 0) { $i++; continue }
+                    $l = [int]$buf[$i + 1]
+                    if ($l -gt 0 -and $i + 1 + $l -lt $len) { $o[[int]$buf[$i]] = [byte[]]$buf[($i + 2)..($i + 1 + $l)] }
+                    $i += 2 + $l
+                }
+                if (-not $o.ContainsKey(53) -or $o[53][0] -ne 2) { continue }   # 2 = DHCPOFFER
+                $server = @(& $toIps $o[54])[0]
+                if (-not $server) { $server = "$($from.Address)" }
+                if (@($r.Offers | Where-Object { $_.Server -eq $server }).Count) { continue }   # renvoi du même serveur
+                $lease = 0
+                if ($o[51]) { $lease = [int64]$o[51][0] * 16777216 + [int64]$o[51][1] * 65536 + [int64]$o[51][2] * 256 + [int64]$o[51][3] }
+                $r.Offers += [pscustomobject]@{
+                    Server = $server; Offered = ('{0}.{1}.{2}.{3}' -f $buf[16], $buf[17], $buf[18], $buf[19])
+                    Mask = @(& $toIps $o[1])[0]; Routers = @(& $toIps $o[3]); Dns = @(& $toIps $o[6])
+                    Domain = $(if ($o[15]) { [Text.Encoding]::ASCII.GetString($o[15]).Trim([char]0) } else { '' }); Lease = $lease
+                }
+            }
+        } catch {
+            $r.ProbeError = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { "$_" }
+        } finally { if ($sock) { $sock.Close() } }
+    }
+
+    # Passerelles et DNS : ceux de la carte puis ceux proposés par les serveurs DHCP
+    $gw = [ordered]@{}; $dn = [ordered]@{}
+    foreach ($g in $a.Gateways) { $gw[$g] = 'carte' }
+    foreach ($d in $a.Dns) { $dn[$d] = 'carte' }
+    foreach ($of in $r.Offers) {
+        foreach ($g in $of.Routers) { if (-not $gw.Contains($g)) { $gw[$g] = 'DHCP' } }
+        foreach ($d in $of.Dns) { if (-not $dn.Contains($d)) { $dn[$d] = 'DHCP' } }
+    }
+    $pg = New-Object Net.NetworkInformation.Ping
+    $r.Gateways = @(foreach ($k in $gw.Keys) {
+        $ok = $false; $ms = 0
+        foreach ($t in 1, 2) { try { $rep = $pg.Send($k, 1000); if ("$($rep.Status)" -eq 'Success') { $ok = $true; $ms = $rep.RoundtripTime; break } } catch {} }
+        [pscustomobject]@{ Ip = $k; Source = $gw[$k]; Ok = $ok; Ms = $ms }
+    })
+    # Question DNS minimale (serveurs racine) : toute réponse portant le même identifiant prouve que le serveur répond
+    $r.Dns = @(foreach ($k in $dn.Keys) {
+        $ok = $false; $u = $null
+        try {
+            $u = New-Object Net.Sockets.UdpClient
+            $u.Client.ReceiveTimeout = 1500
+            $u.Connect($k, 53)
+            $id = Get-Random -Maximum 65535
+            $q = [byte[]]@(($id -shr 8), ($id -band 255), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1)
+            [void]$u.Send($q, $q.Length)
+            $ep = New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0)
+            $resp = $u.Receive([ref]$ep)
+            $ok = $resp.Length -ge 2 -and $resp[0] -eq $q[0] -and $resp[1] -eq $q[1]
+        } catch {} finally { if ($u) { $u.Close() } }
+        [pscustomobject]@{ Ip = $k; Source = $dn[$k]; Ok = $ok }
+    })
+    $r.Domain = @(@($r.Offers | ForEach-Object { $_.Domain }) + $a.Suffix | Where-Object { $_ })[0]
+    [pscustomobject]$r
 }.ToString()
 
 # ================================================================ profils
@@ -867,6 +967,7 @@ function Start-Scan {
     $r = Get-HostsFromRange $s.From.Text $s.To.Text
     if ($r.Error) { $s.Status.ForeColor = [Drawing.Color]::Firebrick; $s.Status.Text = $r.Error; return }
     Update-ScanInfo
+    Start-Infra
     $nic = Get-NicByName $script:Target
     $idx = 0; $own = @(); $ownMac = ''
     if ($nic) {
@@ -874,7 +975,8 @@ function Start-Scan {
         $own = @(Get-LiveIPv4 $nic | ForEach-Object { $_.Ip })
         $ownMac = ($nic.GetPhysicalAddress().GetAddressBytes() | ForEach-Object { '{0:X2}' -f $_ }) -join '-'
     }
-    $s.Btn.Enabled = $false; $s.List.Items.Clear()
+    $s.Btn.Enabled = $false; $s.Btn.Text = 'Scan en cours...'; $s.List.Items.Clear()
+    $s.Bar.Value = 0; $s.Bar.Visible = $true
     $s.Status.ForeColor = [Drawing.Color]::DimGray
     $s.Status.Text = "Démarrage du scan de $($r.Hosts.Count) adresse(s)..."
     Write-Log "Scan $($s.From.Text) -> $($s.To.Text) sur $($script:Target)"
@@ -888,8 +990,10 @@ function Start-Scan {
         $s = $script:Scan
         if (-not $s -or $s.Form.IsDisposed) { $this.Stop(); return }
         $y = $s.Sync
+        # 0-90 % : pings ; 90-99 % : MAC, noms et fabricants ; 100 % : terminé
+        $s.Bar.Value = if ($y.Phase -eq 'names') { 95 } elseif ($y.Total) { [int][math]::Min(90, 90 * $y.Done / $y.Total) } else { 0 }
         $s.Status.Text = if ($y.Phase -eq 'names') {
-            "Recherche des adresses MAC et des noms... ($($y.Found) trouvé(s))"
+            "Recherche des adresses MAC, des fabricants et des noms... ($($y.Found) trouvé(s))"
         } elseif ($y.Current) {
             "Test de $($y.Current)  ($($y.Done)/$($y.Total) testées, $($y.Found) trouvé(s))"
         } else { $s.Status.Text }
@@ -903,7 +1007,8 @@ function Start-Scan {
         $s = $script:Scan
         if (-not $s -or $s.Form.IsDisposed) { return }
         $s.Progress.Stop(); $s.Progress.Dispose()
-        $s.Btn.Enabled = $true
+        $s.Btn.Enabled = $true; $s.Btn.Text = 'Scanner'
+        $s.Bar.Value = 100; $s.Bar.Value = 99; $s.Bar.Value = 100   # astuce : saute l'animation de Windows, la barre est pleine tout de suite
         $byIp = @{}
         foreach ($d in $res) { if ($d) { $byIp[$d.Ip] = $d } }
         # Une ligne par adresse de la plage, dans l'ordre ; celles sans réponse en gris
@@ -911,9 +1016,11 @@ function Start-Scan {
         foreach ($h in $ctx.Hosts) {
             $it = New-Object Windows.Forms.ListViewItem($h)
             $d = $byIp[$h]
+            $it.Tag = ''   # nom « de base » ; les rôles (DHCP, passerelle, DNS) sont ajoutés devant
             if ($d) {
                 $name = $d.Name
                 if ($ctx.Own -contains $h) { $name = ('(ce PC) ' + $name).Trim() }
+                $it.Tag = $name
                 foreach ($v in $d.Mac, $d.Ping, $d.Vendor, $name) { [void]$it.SubItems.Add("$v") }
             } else {
                 foreach ($v in '', '-', '', '') { [void]$it.SubItems.Add($v) }
@@ -922,8 +1029,10 @@ function Start-Scan {
             [void]$s.List.Items.Add($it)
         }
         $s.List.EndUpdate()
+        Update-ScanRoles
         $sec = [math]::Round(((Get-Date) - $ctx.Start).TotalSeconds)
-        $s.Status.Text = "$($byIp.Count) équipement(s) trouvé(s) sur $($ctx.Hosts.Count) adresse(s) en $sec s. Double-clic = copier l'IP."
+        $s.Status.ForeColor = [Drawing.Color]::ForestGreen
+        $s.Status.Text = "✓ Terminé : $($byIp.Count) équipement(s) trouvé(s) sur $($ctx.Hosts.Count) adresse(s) en $sec s. Double-clic = copier l'IP."
         if (-not (Test-Path $VendorFile)) { $s.Status.Text += '  (fabricants : Paramètres > Télécharger la liste)' }
         Write-Log "Scan terminé : $($byIp.Count) équipement(s) sur $($ctx.Hosts.Count)"
     } @{ Own = $own; Start = (Get-Date); Hosts = $r.Hosts }
@@ -979,11 +1088,11 @@ function Show-ScanWindow {
     if ($script:Scan -and -not $script:Scan.Form.IsDisposed) { $script:Scan.Form.Activate(); return }
 
     $f = New-Object Windows.Forms.Form
-    $f.Text = 'Rechercher les équipements'; $f.Font = $UiFont; $f.Icon = $script:WinIcon
-    $f.ClientSize = New-Object Drawing.Size(720, 470)
+    $f.Text = 'Découverte réseau'; $f.Font = $UiFont; $f.Icon = $script:WinIcon
+    $f.ClientSize = New-Object Drawing.Size(720, 592)
     $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false; $f.StartPosition = 'CenterScreen'
 
-    $s = @{ Form = $f }
+    $s = @{ Form = $f; InfraSeq = 0; Roles = @{} }
     $script:Scan = $s
     # Carte utilisée pour la recherche (partagée avec le menu) + rappel de sa config
     [void](Add-Label $f 'Carte' 12 12 45)
@@ -995,24 +1104,262 @@ function Show-ScanWindow {
     [void](Add-Label $f 'à' 200 46 15);  $s.To = Add-TextBox $f 220 46 130 'ex : 192.168.1.254'
     $s.Btn = Add-Button $f 'Scanner' 566 44 142 { Start-Scan }
 
+    # Cadre « Infrastructure réseau » : serveur(s) DHCP, passerelle, DNS, domaine
+    $g = New-Object Windows.Forms.GroupBox
+    $g.Text = 'Infrastructure réseau'; $g.Location = New-Object Drawing.Point(12, 80); $g.Size = New-Object Drawing.Size(696, 124)
+    $f.Controls.Add($g)
+    $s.Infra = @{}; $s.InfraIcon = @{}
+    # Infobulles : explications détaillées au survol de la ligne ou du ⓘ
+    $s.Tip = New-Object Windows.Forms.ToolTip
+    $s.Tip.AutoPopDelay = 30000; $s.Tip.InitialDelay = 200; $s.Tip.ReshowDelay = 100
+    $y = 22
+    foreach ($row in @(@('Dhcp', 'Serveur DHCP'), @('Gw', 'Passerelle'), @('Dns', 'Serveur DNS'), @('Domain', 'Domaine'))) {
+        [void](Add-Label $g $row[1] 12 $y 100)
+        $v = Add-Label $g '' 115 $y 418
+        $v.AutoEllipsis = $true
+        $s.Infra[$row[0]] = $v
+        $i = Add-Label $g 'ⓘ' 536 ($y - 1) 18
+        $i.ForeColor = [Drawing.Color]::SteelBlue; $i.Cursor = [Windows.Forms.Cursors]::Help; $i.Visible = $false
+        $i.Font = New-Object Drawing.Font('Segoe UI', 10)
+        $s.InfraIcon[$row[0]] = $i
+        $y += 24
+    }
+    [void](Add-Button $g 'Actualiser' 566 18 118 { Start-Infra })
+    $s.FwBtn = Add-Button $g "Autoriser la`ndétection DHCP" 566 52 118 { Enable-DhcpFirewall }
+    $s.FwBtn.Height = 44; $s.FwBtn.Visible = $false
+    # Barre animée pendant l'analyse de l'infrastructure
+    $s.InfraBar = New-Object Windows.Forms.ProgressBar
+    $s.InfraBar.Location = New-Object Drawing.Point(566, 104); $s.InfraBar.Size = New-Object Drawing.Size(118, 10)
+    $s.InfraBar.Style = 'Marquee'; $s.InfraBar.MarqueeAnimationSpeed = 30; $s.InfraBar.Visible = $false
+    $g.Controls.Add($s.InfraBar)
+
     $s.List = New-Object Windows.Forms.ListView
-    $s.List.Location = New-Object Drawing.Point(12, 82); $s.List.Size = New-Object Drawing.Size(696, 336)
+    $s.List.Location = New-Object Drawing.Point(12, 214); $s.List.Size = New-Object Drawing.Size(696, 326)
     $s.List.View = 'Details'; $s.List.FullRowSelect = $true; $s.List.GridLines = $true; $s.List.MultiSelect = $false
-    foreach ($col in @(@('Adresse IP', 105), @('Adresse MAC', 125), @('Ping', 70), @('Fabricant', 230), @('Nom', 140))) {
+    foreach ($col in @(@('Adresse IP', 105), @('Adresse MAC', 125), @('Ping', 70), @('Fabricant', 185), @('Nom', 185))) {
         [void]$s.List.Columns.Add($col[0], $col[1])
     }
     $f.Controls.Add($s.List)
     $s.List.add_DoubleClick({ Copy-ScanIp })
 
-    $s.Status = Add-Label $f 'Indique la plage à scanner, puis clique sur Scanner.' 12 432 545
+    # Barre de progression du scan (remplie selon le nombre d'adresses testées)
+    $s.Bar = New-Object Windows.Forms.ProgressBar
+    $s.Bar.Location = New-Object Drawing.Point(12, 548); $s.Bar.Size = New-Object Drawing.Size(545, 12)
+    $s.Bar.Minimum = 0; $s.Bar.Maximum = 100; $s.Bar.Visible = $false
+    $f.Controls.Add($s.Bar)
+    $s.Status = Add-Label $f 'Indique la plage à scanner, puis clique sur Scanner.' 12 562 545
     $s.Status.ForeColor = [Drawing.Color]::DimGray
-    [void](Add-Button $f "Copier l'IP" 566 428 142 { Copy-ScanIp })
+    [void](Add-Button $f "Copier l'IP" 566 550 142 { Copy-ScanIp })
 
     Update-ScanInfo
     $r = Get-AdapterRange $script:Target
     $s.From.Text = $r[0]; $s.To.Text = $r[1]
     $f.AcceptButton = $s.Btn
     $f.Show(); $f.Activate()
+    Start-Infra
+}
+
+# ---------------------------------------------------------------- infrastructure réseau
+
+# Ce que Windows sait déjà de la carte (aucune requête réseau)
+function Get-AdapterNetInfo($Nic) {
+    $info = @{ Ip = ''; Mac = [byte[]](0, 0, 0, 0, 0, 0); Dhcp = $false; DhcpServers = @(); Gateways = @(); Dns = @(); Suffix = '' }
+    if (-not $Nic) { return $info }
+    $pr = $Nic.GetIPProperties()
+    $ipv4 = { param($list) @($list | Where-Object { "$($_.AddressFamily)" -eq 'InterNetwork' -and "$_" -ne '0.0.0.0' } | ForEach-Object { "$_" }) }
+    if ("$($Nic.OperationalStatus)" -eq 'Up') { $info.Ip = @(Get-LiveIPv4 $Nic | ForEach-Object { $_.Ip })[0] }
+    $info.Mac = $Nic.GetPhysicalAddress().GetAddressBytes()
+    try { $info.Dhcp = $pr.GetIPv4Properties().IsDhcpEnabled } catch {}
+    $info.DhcpServers = & $ipv4 $pr.DhcpServerAddresses
+    $info.Gateways = & $ipv4 @($pr.GatewayAddresses | ForEach-Object { $_.Address })
+    $info.Dns = & $ipv4 $pr.DnsAddresses
+    $info.Suffix = "$($pr.DnsSuffix)"
+    $info
+}
+
+# Texte de la ligne + infobulle de détail (sur le texte et sur le ⓘ, affiché seulement s'il y a un détail)
+function Set-InfraRow([string]$Key, [string]$Text, $Color, [string]$Tip = '') {
+    $s = $script:Scan
+    $l = $s.Infra[$Key]; $i = $s.InfraIcon[$Key]
+    $l.Text = $Text; $l.ForeColor = $Color
+    $s.Tip.SetToolTip($l, $Tip); $s.Tip.SetToolTip($i, $Tip)
+    $i.Visible = [bool]$Tip
+}
+
+function Start-Infra {
+    $s = $script:Scan
+    if (-not $s -or $s.Form.IsDisposed) { return }
+    $info = Get-AdapterNetInfo (Get-NicByName $script:Target)
+    $s.InfraSeq++
+    foreach ($k in 'Dhcp', 'Gw', 'Dns', 'Domain') { Set-InfraRow $k 'analyse en cours...' ([Drawing.Color]::DimGray) }
+    $s.FwBtn.Visible = $false
+    $s.InfraBar.Visible = $true
+    $s.Roles = @{}
+    Write-Log "Infrastructure réseau : analyse de $($script:Target)"
+    $args2 = @{ Ip = $info.Ip; Mac = $info.Mac; Gateways = $info.Gateways; Dns = $info.Dns; Suffix = $info.Suffix; RuleName = $DhcpRuleName }
+    Start-Background $InfraWork $args2 {
+        param($res, $ctx, $err)
+        $s = $script:Scan
+        if (-not $s -or $s.Form.IsDisposed -or $ctx.Seq -ne $s.InfraSeq) { return }   # fenêtre fermée ou analyse plus récente
+        $s.InfraBar.Visible = $false
+        $r = @($res)[-1]
+        if ($err -or -not $r) {
+            Set-InfraRow 'Dhcp' "erreur d'analyse : $err" ([Drawing.Color]::Firebrick)
+            foreach ($k in 'Gw', 'Dns', 'Domain') { Set-InfraRow $k '' ([Drawing.Color]::DimGray) }
+            return
+        }
+        Update-InfraPanel $r $ctx.Info
+    } @{ Seq = $s.InfraSeq; Info = $info }
+}
+
+function Update-InfraPanel($R, $Info) {
+    $s = $script:Scan
+    $green = [Drawing.Color]::ForestGreen; $orange = [Drawing.Color]::DarkOrange; $red = [Drawing.Color]::Firebrick; $grey = [Drawing.Color]::DimGray
+    $offers = @($R.Offers)
+    $known = @($Info.DhcpServers)
+
+    $card = $script:Target
+
+    # Durée lisible : « 1 heure », « 30 minutes », « 8 jours »
+    $duration = {
+        param($sec)
+        if ($sec -ge 86400) { $n = [math]::Round($sec / 86400, 1); "$n jour$(if ($n -ge 2) { 's' })" }
+        elseif ($sec -ge 3600) { $n = [math]::Round($sec / 3600, 1); "$n heure$(if ($n -ge 2) { 's' })" }
+        elseif ($sec -gt 0) { $n = [math]::Round($sec / 60); "$n minute$(if ($n -ge 2) { 's' })" }
+        else { 'non indiquée' }
+    }
+    # Ce qu'un serveur DHCP donnerait à ce PC
+    $offerDetail = {
+        param($o)
+        $mask = if ($o.Mask) { "$($o.Mask) (/$(ConvertTo-Prefix $o.Mask))" } else { 'non indiqué' }
+        "   Adresse IP : $($o.Offered)`n   Masque : $mask`n" +
+        "   Passerelle : $(if (@($o.Routers).Count) { $o.Routers -join ', ' } else { 'aucune' })`n" +
+        "   Serveur DNS : $(if (@($o.Dns).Count) { $o.Dns -join ', ' } else { 'aucun' })`n" +
+        "   Durée du bail : $(& $duration $o.Lease)"
+    }
+    $dhcpIntro = "Un serveur DHCP distribue automatiquement les adresses IP aux appareils réglés en « automatique ».`n" +
+                 "L'outil lui a demandé une adresse sans l'accepter : la configuration du PC n'a pas changé.`n`n"
+    $leaseNote = "`n`nBail = durée pendant laquelle l'adresse reste réservée à l'appareil avant d'être renouvelée."
+
+    # --- Serveur DHCP
+    if (-not $Info.Ip) {
+        Set-InfraRow 'Dhcp' 'carte non connectée : rien à analyser' $grey `
+            "La carte « $card » n'a pas d'adresse IP (câble débranché ou réseau absent) : impossible d'interroger le réseau."
+    } elseif ($offers.Count -gt 1) {
+        $tip = $dhcpIntro + "⚠ Plusieurs serveurs DHCP répondent sur le même réseau. Ils se contredisent : chaque appareil reçoit son adresse " +
+               "de l'un ou de l'autre, au hasard. Cause fréquente : une box ou un routeur branché par erreur.`n"
+        foreach ($o in $offers) { $tip += "`nServeur $($o.Server) donnerait à ce PC :`n" + (& $offerDetail $o) + "`n" }
+        Set-InfraRow 'Dhcp' ("⚠ $($offers.Count) serveurs DHCP répondent : " + (($offers | ForEach-Object { $_.Server }) -join ', ') + ' (conflit)') $red ($tip + $leaseNote)
+    } elseif ($offers.Count -eq 1) {
+        $o = $offers[0]
+        Set-InfraRow 'Dhcp' "$($o.Server) répond : il donnerait l'adresse $($o.Offered) à ce PC" $green `
+            ($dhcpIntro + "Serveur $($o.Server) donnerait à ce PC :`n" + (& $offerDetail $o) + $leaseNote)
+    } else {
+        $noDhcp = "Les appareils réglés en « automatique » n'obtiendront pas d'adresse : ils prendront une adresse de secours en 169.254.x.x. " +
+                  "Il faut leur donner une IP fixe."
+        $fw = if ($R.Blocked) { "`n`nLe pare-feu Windows bloque peut-être les réponses : le bouton « Autoriser la détection DHCP » permet de le vérifier." } else { '' }
+        if ($R.ProbeError) {
+            Set-InfraRow 'Dhcp' 'interrogation impossible' $red ($dhcpIntro + "Erreur : $($R.ProbeError)")
+        } elseif ($Info.Dhcp -and $known.Count) {
+            Set-InfraRow 'Dhcp' "$($known -join ', ') n'a pas répondu à la demande" $red `
+                ($dhcpIntro + "Windows indique que la carte « $card » a reçu son adresse de $($known -join ', '), mais ce serveur n'a pas répondu en 3 secondes. " +
+                 "Il est peut-être arrêté ou lent : les appareils risquent de ne plus obtenir d'adresse.$fw")
+        } else {
+            Set-InfraRow 'Dhcp' "aucun serveur DHCP n'a répondu" $red ($dhcpIntro + "Aucune réponse en 3 secondes. $noDhcp$fw")
+        }
+        $s.FwBtn.Visible = [bool]$R.Blocked
+    }
+
+    # --- Passerelle et DNS : ✓ répond / ✗ ne répond pas, et d'où vient l'adresse (expliqué dans l'infobulle)
+    $line = {
+        param($list, [bool]$fem)
+        (@($list) | ForEach-Object {
+            $state = if ($_.Ok) { '✓ répond' } else { '✗ ne répond pas' }
+            $src = if ($_.Source -eq 'DHCP') { 'donné' + $(if ($fem) { 'e' }) + ' par le DHCP' } else { 'réglé' + $(if ($fem) { 'e' }) + ' sur ce PC' }
+            "$($_.Ip) $state ($src)"
+        }) -join '   ·   '
+    }
+    $srcTip = {
+        param($x, [bool]$fem)
+        if ($x.Source -eq 'DHCP') { 'adresse donnée par le serveur DHCP (celle que recevraient les appareils en « automatique »)' }
+        else { "adresse réglée dans la configuration de la carte « $card » de ce PC" }
+    }
+    $gws = @($R.Gateways); $dns = @($R.Dns)
+    $gwIntro = "Passerelle = le routeur par lequel les appareils sortent du réseau local (vers Internet ou d'autres réseaux).`n"
+    if ($gws.Count) {
+        $tip = $gwIntro
+        foreach ($x in $gws) {
+            $st = if ($x.Ok) { "répond au ping en $($x.Ms) ms" } else { 'ne répond pas au ping : éteinte, absente, ou elle bloque le ping' }
+            $tip += "`n• $($x.Ip) : $st.`n   Origine : $(& $srcTip $x $true)."
+        }
+        Set-InfraRow 'Gw' (& $line $gws $true) $(if (@($gws | Where-Object { -not $_.Ok }).Count) { $red } else { $green }) $tip
+    } else {
+        Set-InfraRow 'Gw' 'aucune' $grey ($gwIntro + "`nAucune passerelle n'est réglée sur ce PC ni donnée par un DHCP. " +
+            "C'est normal sur un réseau d'automates isolé : les équipements ne communiquent qu'entre eux.")
+    }
+    $dnsIntro = "Serveur DNS = traduit les noms (ex. www.google.fr) en adresses IP. L'outil lui a envoyé une question de test.`n"
+    if ($dns.Count) {
+        $tip = $dnsIntro
+        foreach ($x in $dns) {
+            $st = if ($x.Ok) { 'a répondu à la question de test' } else { "n'a pas répondu : ce n'est pas (ou plus) un serveur DNS, ou il est injoignable" }
+            $tip += "`n• $($x.Ip) : $st.`n   Origine : $(& $srcTip $x $false)."
+        }
+        Set-InfraRow 'Dns' (& $line $dns $false) $(if (@($dns | Where-Object { -not $_.Ok }).Count) { $red } else { $green }) $tip
+    } else {
+        Set-InfraRow 'Dns' 'aucun' $grey ($dnsIntro + "`nAucun serveur DNS n'est réglé sur ce PC ni donné par un DHCP : " +
+            "les appareils ne pourront joindre les autres que par leur adresse IP. Normal sur un réseau d'automates isolé.")
+    }
+    $domTip = "Domaine = nom du réseau, souvent celui de l'entreprise (ex. entreprise.local), donné par le DHCP ou réglé sur la carte.`n" +
+              "Les appareils l'ajoutent aux noms courts (« serveur » devient « serveur.entreprise.local »)."
+    if ($R.Domain) { Set-InfraRow 'Domain' $R.Domain ([Drawing.Color]::Black) $domTip }
+    else { Set-InfraRow 'Domain' 'aucun' $grey ($domTip + "`n`n« aucun » est normal sur un petit réseau ou un réseau d'automates.") }
+
+    # --- Rôles affichés dans la colonne Nom de la liste
+    $roles = @{}
+    $add = { param($ip, $tag) if (-not $roles.ContainsKey($ip)) { $roles[$ip] = @() }; if ($roles[$ip] -notcontains $tag) { $roles[$ip] += $tag } }
+    foreach ($o in $offers) { & $add $o.Server '[DHCP]' }
+    if (-not $offers.Count) { foreach ($k in $known) { & $add $k '[DHCP]' } }
+    foreach ($x in $gws) { & $add $x.Ip '[Passerelle]' }
+    foreach ($x in $dns) { & $add $x.Ip '[DNS]' }
+    $s.Roles = $roles
+    Update-ScanRoles
+    Write-Log ("Infrastructure : DHCP=" + (($offers | ForEach-Object { $_.Server }) -join ',') + " passerelles=" + (($gws | ForEach-Object { $_.Ip }) -join ',') + " dns=" + (($dns | ForEach-Object { $_.Ip }) -join ',') + " bloqué=$($R.Blocked) erreur=$($R.ProbeError)")
+}
+
+# Colonne Nom = rôles + nom de base (conservé dans Tag)
+function Update-ScanRoles {
+    $s = $script:Scan
+    if (-not $s -or $s.Form.IsDisposed -or -not $s.List.Items.Count) { return }
+    foreach ($it in $s.List.Items) {
+        $tags = $s.Roles[$it.Text]
+        $it.SubItems[4].Text = ((@($tags) -join ' ') + ' ' + "$($it.Tag)").Trim()
+    }
+}
+
+# Autorise les réponses DHCP vers PowerShell (sur demande, après confirmation) :
+# supprime les règles « Windows PowerShell » qui bloquent tout le trafic entrant (créées quand on refuse
+# l'alerte du pare-feu) et ajoute une règle limitée : entrant, UDP, port local 68, depuis le port 67.
+function Enable-DhcpFirewall {
+    $exe = (Get-Process -Id $PID).Path
+    $blocks = @(Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*\powershell.exe' } | Get-NetFirewallRule |
+        Where-Object { "$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Block' -and "$($_.PolicyStoreSourceType)" -eq 'Local' })
+    $txt = "Modifier le pare-feu Windows pour permettre la détection des serveurs DHCP ?`n`n"
+    if ($blocks.Count) { $txt += "• Suppression de $($blocks.Count) règle(s) « $($blocks[0].DisplayName) » qui bloquent tout le trafic entrant vers PowerShell.`n" }
+    $txt += "• Ajout de la règle « $DhcpRuleName » : entrant, UDP, port local 68, depuis le port 67, uniquement pour $exe."
+    $ans = [Windows.Forms.MessageBox]::Show($txt, $AppName, 'YesNo', 'Question')
+    if ($ans -ne 'Yes') { return }
+    try {
+        foreach ($b in $blocks) { Remove-NetFirewallRule -Name $b.Name -ErrorAction Stop; Write-Log "Pare-feu : règle supprimée « $($b.DisplayName) » ($($b.Name))" }
+        if (-not (Get-NetFirewallRule -DisplayName $DhcpRuleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $DhcpRuleName -Direction Inbound -Action Allow -Protocol UDP -LocalPort 68 -RemotePort 67 -Program $exe -Profile Any -ErrorAction Stop | Out-Null
+            Write-Log "Pare-feu : règle ajoutée « $DhcpRuleName »"
+        }
+    } catch {
+        Write-Log "Pare-feu : échec : $_"
+        Show-Message "Impossible de modifier le pare-feu :`n`n$_" 'Error'
+        return
+    }
+    Start-Infra
 }
 
 # ================================================================ icône + menu
@@ -1192,7 +1539,7 @@ function Update-TrayMenu {
     $it = Add-MenuItem $m 'IP rapide...' { Show-QuickIp }
     $it.Font = New-Object Drawing.Font($m.Font, [Drawing.FontStyle]::Bold)
     $script:MenuRemove = Add-MenuItem $m 'Retirer une IP' $null
-    [void](Add-MenuItem $m 'Rechercher les équipements...' { Show-ScanWindow })
+    [void](Add-MenuItem $m 'Découverte réseau...' { Show-ScanWindow })
     [void](Add-MenuItem $m 'Configurer les profils...' { Show-ConfigWindow })
     [void]$m.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
 

@@ -17,7 +17,14 @@ Double-clic sur `LANCER.bat` puis accepter la demande administrateur (UAC). Chan
   - *Tester (ping)* : vérifie qu'un équipement répond après le changement ;
   - *Enregistrer sous* : sauvegarde la saisie comme profil.
 - **Retirer une IP** : apparaît quand la carte a plusieurs IP.
-- **Rechercher les équipements...** : choix de la carte en haut, avec le rappel de sa config (IP, profil), puis scan des adresses *De ... à ...*. Le tableau affiche une ligne par adresse (en gris : pas de réponse) avec MAC, ping, fabricant (déduit du début de la MAC) et nom. (1024 maximum ; le sous-réseau de la carte est proposé par défaut). Affiche l'IP, la MAC et le nom des appareils trouvés, y compris ceux qui bloquent le ping. Double-clic pour copier l'IP.
+- **Découverte réseau...** : choix de la carte en haut, avec le rappel de sa config (IP, profil).
+  - Cadre **Infrastructure réseau** (analysé à l'ouverture, au changement de carte et à chaque scan, sans modifier la config IP du PC) :
+    - *Serveur DHCP* : l'outil envoie une demande DHCP et écoute les réponses pendant 3 s sans en accepter aucune. Il affiche le serveur et ce qu'il propose (IP, masque, durée du bail), et signale en rouge si plusieurs serveurs répondent (conflit probable) ;
+    - *Passerelle* et *DNS* : ceux de la carte et ceux proposés par le DHCP, avec ✓ répond / ✗ ne répond pas ;
+    - *Domaine* : suffixe DNS proposé par le DHCP ou configuré sur la carte ;
+    - si aucune réponse DHCP n'arrive et que le pare-feu Windows bloque PowerShell, le bouton *Autoriser la détection DHCP* propose (après confirmation) de supprimer les règles « Windows PowerShell » qui bloquent le trafic entrant et d'ajouter la règle limitée « IP Tray Manager - réponses DHCP » (UDP, port local 68, depuis le port 67).
+  - Couleurs : vert = trouvé et répond ; rouge = absent ou ne répond pas (DNS muet, aucun serveur DHCP, plusieurs serveurs DHCP en conflit) ; gris = sans objet. Le ⓘ au bout de chaque ligne (ou le survol du texte) explique le résultat en détail : ce qu'est l'élément, d'où vient l'adresse, et ce que proposerait le serveur DHCP (IP, masque, passerelle, DNS, durée du bail).
+  - Scan des adresses *De ... à ...*, avec une barre de progression et « ✓ Terminé » à la fin : une ligne par adresse (en gris : pas de réponse) avec MAC, ping, fabricant (déduit du début de la MAC) et nom. La colonne Nom indique aussi les rôles trouvés : [DHCP], [Passerelle], [DNS]. (1024 maximum ; le sous-réseau de la carte est proposé par défaut). Affiche l'IP, la MAC et le nom des appareils trouvés, y compris ceux qui bloquent le ping. Double-clic pour copier l'IP.
 - **Configurer les profils...** : créer, modifier ou supprimer des profils. *Enregistrer* met à jour le profil qui porte ce nom, sinon en crée un nouveau, puis vide le formulaire pour le suivant. Cliquer sur un profil de la liste charge ses valeurs pour le modifier.
 - **Paramètres** : Démarrer avec Windows, Ouvrir le log, Ouvrir le dossier des profils, Mettre à jour la liste des fabricants (au plus une fois par semaine).
 
